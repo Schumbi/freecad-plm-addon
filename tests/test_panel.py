@@ -1,6 +1,8 @@
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from freecad_plm_addon.panel import (
@@ -50,6 +52,10 @@ from freecad_plm_addon.panel import (
 )
 from freecad_plm_addon.errors import ConflictError
 from freecad_plm_addon.panel_helpers import revision_number_sort_key
+from freecad_plm_addon.panel_state import (
+    workspace_browse_start,
+    workspace_directory_dialog,
+)
 
 
 class PanelTests(unittest.TestCase):
@@ -617,7 +623,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(context_primary_action("checkout_error"), "refresh")
         self.assertEqual(
             context_primary_action("revision", fcstd_revision),
-            "open_readonly",
+            "checkout",
         )
         self.assertEqual(
             context_primary_action("revision", stl_revision),
@@ -769,6 +775,42 @@ class PanelTests(unittest.TestCase):
         self.assertIn("Checkout neu laden oder abbrechen", text)
         self.assertIn("erwartet wird R0003", text)
 
+    def test_workspace_browse_start_accepts_hidden_dot_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hidden = Path(tmp) / ".freecad"
+            hidden.mkdir()
+            child = hidden / "projects"
+            child.mkdir()
+
+            self.assertEqual(workspace_browse_start(str(hidden)), hidden)
+            self.assertEqual(
+                workspace_browse_start(str(child / "missing")),
+                child,
+            )
+
+    def test_workspace_directory_dialog_shows_hidden_folders(self):
+        dialog = Mock()
+        QFileDialog = Mock(return_value=dialog)
+        QFileDialog.Directory = 1
+        QFileDialog.ShowDirsOnly = 2
+        QFileDialog.DontUseNativeDialog = 4
+        QtWidgets = types.SimpleNamespace(QFileDialog=QFileDialog)
+        QtCore = types.SimpleNamespace(
+            QDir=types.SimpleNamespace(Hidden=8, Dirs=16, AllDirs=32)
+        )
+
+        result = workspace_directory_dialog(
+            QtWidgets, QtCore, "parent", Path("/tmp/.freecad")
+        )
+
+        self.assertIs(result, dialog)
+        QFileDialog.assert_called_once_with(
+            "parent", "Arbeitsordner wählen", "/tmp/.freecad"
+        )
+        dialog.setOption.assert_any_call(2, True)
+        dialog.setOption.assert_any_call(4, True)
+        dialog.setFilter.assert_called_once_with(8 | 16 | 32)
+
     def test_unchanged_checkout_text_includes_saved_count(self):
         self.assertEqual(
             unchanged_checkout_text(saved_count=2),
@@ -845,13 +887,17 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(revision_is_checkout_editable({"file_format": "step"}))
         self.assertFalse(revision_is_checkout_editable({"file_format": "stl"}))
 
-    def test_revision_primary_action_is_read_only_for_all_formats(self):
+    def test_revision_primary_action_checks_out_editable_fcstd(self):
         self.assertEqual(
             revision_primary_action({"id": 1, "file_format": "fcstd"}),
-            "open_readonly",
+            "checkout",
         )
         self.assertEqual(
             revision_primary_action({"id": 2, "file_format": "step"}),
+            "open_readonly",
+        )
+        self.assertEqual(
+            revision_primary_action({"id": 3, "file_format": "stl"}),
             "open_readonly",
         )
         self.assertEqual(revision_primary_action({"file_format": "stl"}), "missing_revision")
@@ -859,12 +905,49 @@ class PanelTests(unittest.TestCase):
     def test_revision_workflow_hint_explains_double_click(self):
         self.assertEqual(
             revision_workflow_hint({"id": 1, "file_format": "fcstd"}),
-            "FCStd: bearbeitbar · Doppelklick öffnet schreibgeschützt; Checkout über die Aktion",
+            "FCStd: bearbeitbar · Doppelklick startet den Checkout",
         )
         self.assertEqual(
             revision_workflow_hint({"id": 2, "file_format": "stl"}),
             "STL: Austauschmodell · Doppelklick öffnet schreibgeschützt",
         )
+
+    def test_open_selected_revision_checks_out_fcstd(self):
+        panel = object.__new__(PLMPanel)
+        panel.selected_revision = Mock(return_value={"id": 1, "file_format": "fcstd"})
+        panel.checkout_selected_revision = Mock()
+        panel.open_selected_revision_readonly = Mock()
+
+        panel.open_selected_revision()
+
+        panel.checkout_selected_revision.assert_called_once_with()
+        panel.open_selected_revision_readonly.assert_not_called()
+
+    def test_open_selected_revision_opens_step_read_only(self):
+        panel = object.__new__(PLMPanel)
+        panel.selected_revision = Mock(return_value={"id": 2, "file_format": "step"})
+        panel.checkout_selected_revision = Mock()
+        panel.open_selected_revision_readonly = Mock()
+
+        panel.open_selected_revision()
+
+        panel.open_selected_revision_readonly.assert_called_once_with()
+        panel.checkout_selected_revision.assert_not_called()
+
+    def test_browser_double_click_uses_format_primary_action(self):
+        panel = object.__new__(PLMPanel)
+        item = Mock()
+        panel.tree_item_kind = Mock(return_value="revision")
+        panel.selected_tree_checkout = Mock(return_value=None)
+        panel.active_checkout_id = Mock(return_value=None)
+        panel.tree_item_checkout_error = Mock(return_value="")
+        panel.open_selected_revision = Mock()
+        panel.open_selected_revision_readonly = Mock()
+
+        panel.browser_item_double_clicked(item)
+
+        panel.open_selected_revision.assert_called_once_with()
+        panel.open_selected_revision_readonly.assert_not_called()
 
     def test_revisions_from_part_detail_accepts_wrapped_part(self):
         revisions = [{"id": 1}, {"id": 2}]

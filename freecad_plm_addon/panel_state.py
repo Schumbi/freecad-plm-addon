@@ -1,5 +1,7 @@
 """Connection settings, contextual actions and checkout state."""
 
+from pathlib import Path
+
 from .api_client import PLMClient
 from .errors import PLMError
 from .workspace import ensure_checkout_metadata, read_manifest
@@ -20,6 +22,29 @@ from .panel_helpers import (
     revision_is_checkout_editable,
     save_slicer_settings,
 )
+
+
+def workspace_browse_start(value):
+    """Startordner fuer den Verzeichnisdialog, auch fuer versteckte Dot-Ordner."""
+    raw = str(value or "").strip()
+    start = Path(raw).expanduser() if raw else Path.home()
+    if not start.is_absolute():
+        start = Path.home() / start
+    while not start.is_dir() and start != start.parent:
+        start = start.parent
+    return start
+
+
+def workspace_directory_dialog(QtWidgets, QtCore, parent, start_dir):
+    """Verzeichnisdialog, der auch versteckte Ordner wie ``.freecad`` anzeigt."""
+    dialog = QtWidgets.QFileDialog(parent, "Arbeitsordner wählen", str(start_dir))
+    dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog, True)
+    dialog.setFileMode(QtWidgets.QFileDialog.Directory)
+    dialog.setOption(QtWidgets.QFileDialog.ShowDirsOnly, True)
+    dialog.setFilter(
+        QtCore.QDir.Hidden | QtCore.QDir.Dirs | QtCore.QDir.AllDirs
+    )
+    return dialog
 
 
 class PanelStateMixin:
@@ -400,7 +425,9 @@ class PanelStateMixin:
                 if state in ("server", "error") and checkout_can_cancel(checkout):
                     more.append(("Checkout verwerfen", self.cancel_selected_checkout))
                 if revision_is_checkout_editable(revision or {}):
-                    more.append(("Auschecken", self.checkout_selected_revision))
+                    more.append(
+                        ("Schreibgeschützt öffnen", self.open_selected_revision_readonly)
+                    )
                     if (
                         self.active_checkout_id() is not None
                         and revision.get("id") != active_checkout_revision_id(self.active_checkout)
@@ -546,11 +573,17 @@ class PanelStateMixin:
             reveal.setText("Verbergen" if checked else "Anzeigen")
 
         def choose_workspace():
-            chosen = self.QtWidgets.QFileDialog.getExistingDirectory(
-                dialog, "Arbeitsordner wählen", workspace_root.text().strip()
+            chooser = workspace_directory_dialog(
+                self.QtWidgets,
+                self.QtCore,
+                dialog,
+                workspace_browse_start(workspace_root.text()),
             )
+            if chooser.exec_() != self.QtWidgets.QDialog.Accepted:
+                return
+            chosen = chooser.selectedFiles()
             if chosen:
-                workspace_root.setText(chosen)
+                workspace_root.setText(chosen[0])
 
         def test_connection():
             url = server_url.text().strip()

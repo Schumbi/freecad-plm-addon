@@ -143,6 +143,25 @@ class BackgroundWorkQtTests(unittest.TestCase):
             time.sleep(.02)
         self.assertEqual(activity, ["start", "end"])
 
+    def test_print_dialog_stl_checkbox_controls_new_project_selection(self):
+        parent = QtWidgets.QWidget()
+        checked = []
+        client = Mock()
+
+        def create_without_stl_sources():
+            dialog = parent.findChild(QtWidgets.QDialog)
+            checkbox = dialog.findChild(QtWidgets.QCheckBox, "add_stl_sources")
+            checked.append(checkbox.isChecked())
+            checkbox.setChecked(False)
+            dialog.findChild(QtWidgets.QPushButton, "create_print_project").click()
+
+        QtCore.QTimer.singleShot(30, create_without_stl_sources)
+        self.assertEqual(
+            choose_print_project(parent, QtCore, None, QtWidgets, [], client),
+            ("new", None, False),
+        )
+        self.assertEqual(checked, [True])
+
     def test_network_indicator_keeps_its_place_and_disables_project_controls(self):
         widget = QtWidgets.QWidget()
         layout = QtWidgets.QHBoxLayout(widget)

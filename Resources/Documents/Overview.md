@@ -55,7 +55,9 @@ STEP- und STL-Revisionen können schreibgeschützt geöffnet werden. Bearbeitbar
 Mit **Druckprojekt öffnen/erstellen** wird die ausgewählte Revision zur ersten
 Quelle eines Druckprojekts. Weitere Quellen werden demselben Druckprojekt
 zugeordnet; dessen 3MF-Datei ist der gemeinsame, veränderliche Arbeitsstand für
-den Slicer.
+den Slicer. Der Slicer öffnet diese Datei als Projekt, sodass **Speichern**
+beziehungsweise `Strg+S` direkt in den überwachten Arbeitsstand schreibt; die
+Änderung wird anschließend automatisch synchronisiert.
 
 ## Varianten direkt in FreeCAD
 

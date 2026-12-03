@@ -491,9 +491,9 @@ class PanelBrowserMixin:
         elif state in ("server", "error"):
             self.reopen_selected_checkout()
         else:
-            # Doppelklick ist eine Navigationsgeste wie im Dateibrowser:
-            # Er darf keinen Server-Checkout ausloesen.
-            self.open_selected_revision_readonly()
+            # Die Hauptaktion folgt dem Dateiformat: FCStd wird bearbeitbar
+            # ausgecheckt, STEP/STL werden schreibgeschützt geoeffnet.
+            self.open_selected_revision()
 
     def show_browser_context_menu(self, position):
         item = self.browser_tree.itemAt(position)

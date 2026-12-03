@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Neu erzeugte Druckprojekt-3MF werden als Slicer-Projekt gekennzeichnet.
+  Bambu Studio und OrcaSlicer verwenden dadurch den von FreeCAD-PLM
+  überwachten Pfad als Projektpfad; `Strg+S` speichert direkt dorthin, statt
+  einen anderen Speicherort zu verlangen.
+- FCStd-Revisionen werden per Doppelklick und Hauptaktion wieder ausgecheckt
+  und bearbeitbar im Arbeitsordner geöffnet. `Schreibgeschützt öffnen` bleibt
+  als eigene Aktion im Menü; STEP-/STL-Revisionen öffnen weiterhin nur
+  schreibgeschützt.
+- Druckprojekt-Dialog: Die Checkbox **Externe STL-Dateien nach dem Anlegen
+  hinzufügen** steuert vor dem Erstellen, ob danach der STL-Dateidialog
+  erscheint. Standardmäßig bleibt der bisherige Ablauf mit Dateidialog aktiv.
+- Der Standard-Arbeitsordner bleibt `~/FreeCAD-PLM`; eine konfigurierte
+  Einstellung wie `~/.freecad-plm` wird unverändert verwendet. Zusätzlich darf
+  ein anderer versteckter Ordner wie `~/.freecad` gewählt werden; der
+  Ordnerdialog zeigt versteckte Verzeichnisse an. Checkouts schreiben dorthin
+  unter `<server>/<projekt>/checkout-<id>/`.
 - Nemo-Actions für den Import lokaler Ordner in FreeCAD-PLM. Der Import kann
   ein neues Projekt oder einen Projektstand in einem bestehenden Projekt
   anlegen, alle Dateien oder nur CAD-Dateien übertragen und STEP-/STL-Dateien

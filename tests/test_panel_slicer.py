@@ -7,6 +7,8 @@ from zipfile import ZipFile
 
 from freecad_plm_addon.panel import PLMPanel
 from freecad_plm_addon.slicer import (
+    PROJECT_SETTINGS_MEMBER,
+    is_slicer_project_3mf,
     read_3mf_sources,
     read_sync_state,
     revision_sources,
@@ -57,6 +59,18 @@ class PanelSlicerTests(unittest.TestCase):
     def write_mesh(self, source, output):
         with ZipFile(output, "w") as archive:
             archive.writestr("3D/3dmodel.model", "<model><triangle /></model>")
+            archive.writestr("Metadata/project_settings.config", b"")
+
+    def strip_project_marker(self):
+        with ZipFile(self.target) as source:
+            members = [
+                (member, source.read(member))
+                for member in source.infolist()
+                if member.filename != PROJECT_SETTINGS_MEMBER
+            ]
+        with ZipFile(self.target, "w") as target:
+            for member, data in members:
+                target.writestr(member, data)
 
     def set_sources(self, revision_id=None):
         if revision_id is not None:
@@ -97,6 +111,26 @@ class PanelSlicerTests(unittest.TestCase):
         state = read_sync_state(self.target)
         self.assertEqual(state["print_project_id"], 8)
         self.assertIsNone(state["manufacturing_file_id"])
+
+    def test_legacy_generic_3mf_is_marked_and_synced_before_launch(self):
+        self.set_sources(187)
+        self.strip_project_marker()
+        self.set_sources(187)
+        self.assertFalse(is_slicer_project_3mf(self.target))
+        previous_server_sha = read_sync_state(self.target)["server_sha256"]
+
+        PLMPanel.open_selected_revision_in_slicer(self.panel)
+
+        self.assertTrue(is_slicer_project_3mf(self.target))
+        state = read_sync_state(self.target)
+        self.assertEqual(state["local_sha256"], sha256_file(self.target))
+        self.assertEqual(state["server_sha256"], previous_server_sha)
+        self.assertNotEqual(state["local_sha256"], previous_server_sha)
+        self.assertEqual(state["sync_status"], "pending")
+        self.panel._sync_slicer_project_path.assert_not_called()
+        self.launch.assert_called_once()
+        launched_path = self.launch.call_args.args[0]
+        self.assertTrue(is_slicer_project_3mf(launched_path))
 
     def test_multiple_print_projects_require_explicit_selection(self):
         self.set_sources(187)
@@ -149,6 +183,40 @@ class PanelSlicerTests(unittest.TestCase):
         )
         self.assertEqual(read_sync_state(self.target)["print_project_id"], 9)
         self.export.assert_called_once()
+        self.launch.assert_called_once()
+
+    def test_new_project_can_skip_external_stl_dialog(self):
+        self.set_sources(187)
+        self.target.unlink()
+        self.panel.choose_print_project.side_effect = None
+        self.panel.choose_print_project.return_value = ("new", None, False)
+        self.panel.QtWidgets.QInputDialog.getText.return_value = ("DP-183-2", True)
+        self.client.create_print_project.return_value = {"id": 9, "code": "DP-183-2"}
+        PLMPanel.open_selected_revision_in_slicer(self.panel)
+        self.client.create_print_project.assert_called_once_with(
+            183, "DP-183-2", "Druckprojekt A-001", require_new=True,
+        )
+        self.panel.QtWidgets.QFileDialog.getOpenFileNames.assert_not_called()
+        self.client.add_print_project_source.assert_not_called()
+        self.assertEqual(read_sync_state(self.target)["print_project_id"], 9)
+        self.launch.assert_called_once()
+
+    def test_new_project_adds_external_stl_sources_when_selected_beforehand(self):
+        self.set_sources(187)
+        self.target.unlink()
+        self.panel.choose_print_project.side_effect = None
+        self.panel.choose_print_project.return_value = ("new", None, True)
+        self.panel.QtWidgets.QInputDialog.getText.return_value = ("DP-183-2", True)
+        self.panel.QtWidgets.QFileDialog.getOpenFileNames.return_value = (
+            ["/tmp/external.stl"], "",
+        )
+        self.client.create_print_project.return_value = {"id": 9, "code": "DP-183-2"}
+        PLMPanel.open_selected_revision_in_slicer(self.panel)
+        self.panel.QtWidgets.QFileDialog.getOpenFileNames.assert_called_once()
+        self.client.add_print_project_source.assert_called_once_with(
+            9, "/tmp/external.stl",
+        )
+        self.assertEqual(read_sync_state(self.target)["print_project_id"], 9)
         self.launch.assert_called_once()
 
     def test_existing_changed_sources_open_without_rebuilding(self):

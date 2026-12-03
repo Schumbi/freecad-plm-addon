@@ -279,6 +279,47 @@ def validate_3mf(path):
 
 SOURCES_MEMBER = "Metadata/freecad_plm_sources.json"
 SOURCES_RELATIONSHIP = "urn:freecad-plm:relationships:sources"
+PROJECT_SETTINGS_MEMBER = "Metadata/project_settings.config"
+MODEL_SETTINGS_MEMBER = "Metadata/model_settings.config"
+
+
+def is_slicer_project_3mf(project_path):
+    """Return True when Bambu Studio/OrcaSlicer treat the 3MF as a project.
+
+    Both slicers only keep the opened file as project path (and therefore save
+    in place) when one of their project metadata parts exists. A plain CAD 3MF
+    is imported as geometry instead and Save asks for a new destination.
+    """
+    try:
+        with ZipFile(project_path) as archive:
+            names = set(archive.namelist())
+    except (OSError, BadZipFile):
+        return False
+    return bool(names & {PROJECT_SETTINGS_MEMBER, MODEL_SETTINGS_MEMBER})
+
+
+def mark_3mf_as_slicer_project(project_path):
+    """Add an empty project marker so the first save stays at the watched path.
+
+    Bambu Studio 02.09 and OrcaSlicer detect a project by the presence of
+    ``Metadata/project_settings.config`` or ``Metadata/model_settings.config``.
+    An empty project config is skipped by their loaders and leaves defaults
+    untouched; the slicer writes the real settings on the first save.
+    """
+    project_path = Path(project_path)
+    with ZipFile(project_path) as archive:
+        if set(archive.namelist()) & {PROJECT_SETTINGS_MEMBER, MODEL_SETTINGS_MEMBER}:
+            return False
+    temporary = project_path.with_name(f".{project_path.name}.{uuid4().hex}.tmp")
+    try:
+        with ZipFile(project_path) as source, ZipFile(temporary, "w", ZIP_DEFLATED) as target:
+            for member in source.infolist():
+                target.writestr(member, source.read(member))
+            target.writestr(PROJECT_SETTINGS_MEMBER, b"")
+        temporary.replace(project_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
 
 
 def revision_sources(manifest, revision_id, server_url=""):
@@ -413,6 +454,7 @@ def export_revision_manifest_to_3mf(
         write_3mf_sources(temporary, revision_sources(
             manifest, revision_id, getattr(client, "base_url", "")
         ))
+        mark_3mf_as_slicer_project(temporary)
         validate_3mf(temporary)
         current_sha = sha256_file(target_path) if target_path.is_file() else None
         if current_sha != original_sha:

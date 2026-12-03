@@ -251,15 +251,18 @@ def revision_is_checkout_editable(revision):
 def revision_primary_action(revision):
     if not isinstance(revision, dict) or revision.get("id") is None:
         return "missing_revision"
-    # Ansehen ist die Primaeraktion; der Checkout ist eine bewusste
-    # Zusatzaktion (Menue/Toolbar).
+    # Bearbeitbare FCStd-Revisionen werden direkt ausgecheckt, damit die
+    # geoeffnete Datei gespeichert und wieder eingecheckt werden kann.
+    # STEP/STL bleiben reine Ansichtsformate.
+    if revision_is_checkout_editable(revision):
+        return "checkout"
     return "open_readonly"
 
 
 def revision_workflow_hint(revision):
     file_format = revision_format_label(revision) or "CAD"
     if revision_is_checkout_editable(revision):
-        return f"{file_format}: bearbeitbar · Doppelklick öffnet schreibgeschützt; Checkout über die Aktion"
+        return f"{file_format}: bearbeitbar · Doppelklick startet den Checkout"
     return f"{file_format}: Austauschmodell · Doppelklick öffnet schreibgeschützt"
 
 

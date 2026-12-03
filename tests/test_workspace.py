@@ -256,6 +256,48 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(path.name, "checkout-17")
         self.assertEqual(path.parent.name, "PRJ")
 
+    def test_checkout_dir_supports_hidden_workspace_folder(self):
+        path = checkout_dir("~/.freecad-plm", "https://plm.lan.schumbi.de", "PRJ", 17)
+        self.assertEqual(path.name, "checkout-17")
+        self.assertEqual(path.parent.name, "PRJ")
+        self.assertEqual(path.parent.parent.name, "plm-lan-schumbi-de")
+        self.assertEqual(path.parent.parent.parent.name, ".freecad-plm")
+
+    def test_checkout_can_write_into_literal_freecad_folder(self):
+        class FakeClient:
+            def download_revision_file(self, _url, target_path, _sha256):
+                Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(target_path).write_bytes(b"abc")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / ".freecad"
+            target_dir = checkout_dir(
+                str(workspace), "https://plm.lan.schumbi.de", "PRJ", 17
+            )
+            manifest = {
+                "files": [
+                    {
+                        "path": "part.FCStd",
+                        "download_url": "https://plm.example/file",
+                        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                        "is_root": True,
+                    }
+                ]
+            }
+
+            write_manifest(target_dir, manifest)
+            downloaded = ensure_checkout_manifest_files(
+                FakeClient(), manifest, target_dir
+            )
+
+            self.assertEqual(
+                target_dir.parent.parent.parent,
+                workspace,
+            )
+            self.assertEqual(downloaded, [target_dir / "files" / "part.FCStd"])
+            self.assertEqual(downloaded[0].read_bytes(), b"abc")
+            self.assertTrue(downloaded[0].stat().st_mode & 0o200)
+
     def test_readonly_revision_dir(self):
         path = readonly_revision_dir("~/FreeCAD-PLM", "https://plm.lan.schumbi.de", "PRJ", 23)
         self.assertEqual(path.name, "revision-23")
@@ -395,6 +437,30 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(downloaded, [])
             self.assertEqual(client.calls, 0)
             self.assertEqual(path.read_bytes(), b"local changes")
+
+    def test_ensure_checkout_manifest_files_makes_existing_file_writable(self):
+        class FakeClient:
+            def download_revision_file(self, _url, _target_path, _sha256):
+                raise AssertionError("Vorhandene Checkout-Datei darf nicht neu geladen werden.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "files" / "part.FCStd"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"local changes")
+            path.chmod(0o444)
+            manifest = {
+                "files": [
+                    {
+                        "path": "part.FCStd",
+                        "download_url": "https://plm.example/file",
+                        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    }
+                ]
+            }
+
+            ensure_checkout_manifest_files(FakeClient(), manifest, tmp)
+
+            self.assertTrue(path.stat().st_mode & 0o200)
 
     def test_changed_manifest_files_returns_modified_files(self):
         with tempfile.TemporaryDirectory() as tmp:

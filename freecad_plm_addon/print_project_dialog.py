@@ -32,8 +32,20 @@ def choose_print_project(parent, QtCore, QtGui, QtWidgets, projects, client):
     listing.setColumnWidth(2, 100)
     listing.setIconSize(QtCore.QSize(128, 96))
     layout.addWidget(listing)
+    add_stl_sources = QtWidgets.QCheckBox(
+        "Externe STL-Dateien nach dem Anlegen hinzufügen"
+    )
+    add_stl_sources.setObjectName("add_stl_sources")
+    add_stl_sources.setChecked(True)
+    add_stl_sources.setToolTip(
+        "Öffnet nach dem Anlegen des Druckprojekts einen Dateidialog für "
+        "zusätzliche externe STL-Quellen. Ohne diese Option wird das Projekt "
+        "direkt geöffnet."
+    )
+    layout.addWidget(add_stl_sources)
     buttons = QtWidgets.QHBoxLayout()
     create = QtWidgets.QPushButton("Neues Druckprojekt erstellen")
+    create.setObjectName("create_print_project")
     open_button = QtWidgets.QPushButton("Ausgewähltes öffnen")
     cancel = QtWidgets.QPushButton("Abbrechen")
     for button in (create, open_button, cancel):
@@ -71,14 +83,14 @@ def choose_print_project(parent, QtCore, QtGui, QtWidgets, projects, client):
     else:
         hint.setText("Für dieses PLM-Projekt gibt es noch kein Druckprojekt. Du kannst jetzt ein neues erstellen.")
 
-    def choose_new():
-        selection.append(("new", None))
+    def choose_new(*args):
+        selection.append(("new", None, add_stl_sources.isChecked()))
         dialog.accept()
 
     def choose_existing(*args):
         row = listing.indexOfTopLevelItem(listing.currentItem())
         if 0 <= row < len(projects):
-            selection.append(("existing", projects[row]))
+            selection.append(("existing", projects[row], False))
             dialog.accept()
 
     def update_previews():

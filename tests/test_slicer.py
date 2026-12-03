@@ -14,7 +14,9 @@ from freecad_plm_addon.slicer import (
     export_revision_manifest_to_3mf,
     export_revision_manifest_to_stl,
     flatpak_cli_command,
+    is_slicer_project_3mf,
     launch_slicer,
+    mark_3mf_as_slicer_project,
     parse_extra_args,
     reconcile_slicer_project,
     read_sync_state,
@@ -24,6 +26,8 @@ from freecad_plm_addon.slicer import (
     read_3mf_sources,
     slicer_sources_status,
     write_3mf_sources,
+    MODEL_SETTINGS_MEMBER,
+    PROJECT_SETTINGS_MEMBER,
     SOURCES_MEMBER,
     SlicerProjectMonitor,
     slicer_project_dir,
@@ -85,6 +89,38 @@ class SlicerTests(unittest.TestCase):
                 self.assertNotIn(b"secret", archive.read(SOURCES_MEMBER))
                 self.assertIn(b'application/json', archive.read("[Content_Types].xml"))
                 self.assertEqual(archive.read("_rels/.rels").count(b"urn:freecad-plm:relationships:sources"), 1)
+
+    def test_marks_plain_cad_3mf_once_as_slicer_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plain.3mf"
+            with ZipFile(path, "w") as archive:
+                archive.writestr("3D/3dmodel.model", "<model><triangle /></model>")
+
+            self.assertFalse(is_slicer_project_3mf(path))
+            self.assertTrue(mark_3mf_as_slicer_project(path))
+            self.assertTrue(is_slicer_project_3mf(path))
+            with ZipFile(path) as archive:
+                self.assertEqual(archive.read(PROJECT_SETTINGS_MEMBER), b"")
+                self.assertEqual(
+                    archive.read("3D/3dmodel.model"),
+                    b"<model><triangle /></model>",
+                )
+
+            original = path.read_bytes()
+            self.assertFalse(mark_3mf_as_slicer_project(path))
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_existing_slicer_project_is_not_modified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "project.3mf"
+            with ZipFile(path, "w") as archive:
+                archive.writestr("3D/3dmodel.model", "<model><triangle /></model>")
+                archive.writestr(MODEL_SETTINGS_MEMBER, "<config />")
+            original = path.read_bytes()
+
+            self.assertTrue(is_slicer_project_3mf(path))
+            self.assertFalse(mark_3mf_as_slicer_project(path))
+            self.assertEqual(path.read_bytes(), original)
 
     def test_sources_detect_dependency_revision_hash_addition_and_removal(self):
         manifest = self.source_manifest()
@@ -370,6 +406,9 @@ class SlicerTests(unittest.TestCase):
             self.assertEqual(client.revision_id, 147)
             self.assertEqual(len(client.downloaded), 2)
             self.assertEqual(validate_3mf(target), target)
+            self.assertTrue(is_slicer_project_3mf(target))
+            with ZipFile(target) as archive:
+                self.assertEqual(archive.read(PROJECT_SETTINGS_MEMBER), b"")
 
     def test_manifest_stl_export_downloads_dependencies_and_uses_root(self):
         class FakeClient:

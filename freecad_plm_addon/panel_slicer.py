@@ -162,6 +162,7 @@ class PanelSlicerMixin:
             SlicerProjectMonitor,
             export_revision_manifest_to_3mf,
             launch_slicer,
+            mark_3mf_as_slicer_project,
             migrate_legacy_slicer_project,
             read_sync_state,
             reconcile_slicer_project,
@@ -207,7 +208,9 @@ class PanelSlicerMixin:
             if selection is None:
                 self.set_status("Öffnen des Druckprojekts abgebrochen.")
                 return
-            action, print_project = selection
+            action, print_project = selection[:2]
+            # Older callers return only (action, project); keep their behavior.
+            add_stl_sources = selection[2] if len(selection) > 2 else True
             if action == "new":
                 from .print_project_dialog import next_print_project_code
                 suggested = next_print_project_code(projects, project["id"], revision_id)
@@ -223,14 +226,15 @@ class PanelSlicerMixin:
                     f"Druckprojekt {part.get('number', '')} {revision.get('revision_code', '')}".strip(),
                     require_new=True,
                 )
-                source_paths, _selected_filter = self.QtWidgets.QFileDialog.getOpenFileNames(
-                    None,
-                    "Externe STL-Quellen zum Druckprojekt hinzufügen (optional)",
-                    "",
-                    "STL-Dateien (*.stl)",
-                )
-                for source_path in source_paths:
-                    client.add_print_project_source(print_project["id"], source_path)
+                if add_stl_sources:
+                    source_paths, _selected_filter = self.QtWidgets.QFileDialog.getOpenFileNames(
+                        None,
+                        "Externe STL-Quellen zum Druckprojekt hinzufügen (optional)",
+                        "",
+                        "STL-Dateien (*.stl)",
+                    )
+                    for source_path in source_paths:
+                        client.add_print_project_source(print_project["id"], source_path)
             if action == "existing" and print_project["primary_revision_id"] != revision_id:
                 revision = client.get_revision(print_project["primary_revision_id"])
                 revision_id = revision["id"]
@@ -281,6 +285,7 @@ class PanelSlicerMixin:
                     reconcile_action = "rebuild"
                 else:
                     self._sync_slicer_project_path(target_path, revision, state)
+                    state = read_sync_state(target_path)
                     server_project = client.get_print_project(print_project["id"]).get("slicer_project")
             elif reconcile_action in ("download", "current") and server_project:
                 if reconcile_action == "download":
@@ -334,6 +339,18 @@ class PanelSlicerMixin:
                 )
 
             validate_3mf(target_path)
+            # Older generic exports lack the project marker. Add it so Bambu
+            # Studio/OrcaSlicer save back to this path. The marker alone is no
+            # user change; keep the last server hash and upload it on the next
+            # save instead of forcing a network request while opening.
+            marker_added = mark_3mf_as_slicer_project(target_path)
+            if marker_added:
+                state.update(
+                    {
+                        "local_sha256": sha256_file(target_path),
+                        "sync_status": "pending",
+                    }
+                )
             slicer_label = SLICERS.get(self.slicer_kind, {}).get("label", "")
             if not slicer_label:
                 joined = " ".join(command).lower()
@@ -347,7 +364,8 @@ class PanelSlicerMixin:
                 }
             )
             write_sync_state(target_path, state)
-            self._sync_slicer_project_path(target_path, revision, state)
+            if not marker_added:
+                self._sync_slicer_project_path(target_path, revision, state)
             if previous_monitor is not None:
                 previous_monitor.stop()
                 previous_monitor = None

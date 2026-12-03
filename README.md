@@ -131,10 +131,15 @@ werden. Der ursprüngliche Importordner wird auf Wunsch erst danach nach
 `~/FreeCAD-PLM/imported/...` verschoben.
 
 Nur FCStd-Revisionen können als Checkout-Root bearbeitet und eingecheckt
-werden. STEP/STP werden beim schreibgeschützten Öffnen über FreeCADs
-`Import`-Modul und STL über das `Mesh`-Modul in ein neues, nicht gespeichertes
-Arbeitsdokument geladen. Sie können außerdem als unveränderte Begleitdateien in
-einem FCStd-Checkout liegen.
+werden. Ein Doppelklick auf eine FCStd-Revision oder die Hauptaktion
+`Auschecken` reserviert die Revision und lädt die Dateien bearbeitbar in den
+Arbeitsordner (standardmäßig `~/FreeCAD-PLM/<server>/<projekt>/checkout-<id>/`).
+Dort lassen sie sich in FreeCAD ändern, speichern und anschließend wieder
+einchecken. `Schreibgeschützt öffnen` bleibt als eigene Aktion für reine
+Ansichten verfügbar. STEP/STP werden beim schreibgeschützten Öffnen über
+FreeCADs `Import`-Modul und STL über das `Mesh`-Modul in ein neues, nicht
+gespeichertes Arbeitsdokument geladen. Sie können außerdem als unveränderte
+Begleitdateien in einem FCStd-Checkout liegen.
 
 Der Befehl `PLM-Link öffnen` akzeptiert Revisionslinks aus dem Web-UI. Beim
 FreeCAD-Start richtet das Addon das Schema `freecad-plm://` automatisch für den
@@ -177,9 +182,12 @@ sich auf die im Baum ausgewählte Revision.
 Die Bilder werden im Hintergrund geladen. Bei Neuerstellung wird ein freier
 Code vorgeschlagen; belegte Codes werden abgewiesen. **Abbrechen** öffnet und
 erstellt kein Projekt.
-Optional ausgewählte externe STL-Dateien werden als weitere Quellen im PLM
-gespeichert. Weitere PLM-Revisionen lassen sich später mit `Zum Druckprojekt
-hinzufügen` zuordnen.
+Die Checkbox **Externe STL-Dateien nach dem Anlegen hinzufügen** steuert bereits
+im Auswahldialog, ob nach dem Anlegen der STL-Dateidialog erscheint. Sie ist
+standardmäßig aktiviert, damit der bisherige Ablauf erhalten bleibt; ohne Haken
+wird das neue Druckprojekt direkt geöffnet. Optional ausgewählte externe
+STL-Dateien werden als weitere Quellen im PLM gespeichert. Weitere
+PLM-Revisionen lassen sich später mit `Zum Druckprojekt hinzufügen` zuordnen.
 
 Das Druckprojekt besitzt genau einen veränderlichen 3MF-Arbeitsstand. Beim
 ersten Öffnen erzeugt das Addon aus der primären Revision und ihren
@@ -195,6 +203,21 @@ Beim FCStd-Export wählt das Addon sichtbare Geometrie auf der höchsten
 sinnvollen Ebene aus. Enthält ein sichtbarer `PartDesign::Body` ein ebenfalls
 sichtbares Tip-Feature, wird nur der Body exportiert; dadurch erscheint das
 Modell im Slicer nicht doppelt. Unabhängige Körper und Meshes bleiben erhalten.
+
+Neu erzeugte 3MF erhalten einen leeren Projektmarker
+`Metadata/project_settings.config`. Bambu Studio 02.09 und OrcaSlicer erkennen
+daran eine Projektdatei statt eines reinen Geometrieimports. Der Slicer
+übernimmt deshalb den geöffneten Pfad als Projektpfad; **Speichern** beziehungsweise
+`Strg+S` schreibt direkt in den vom Addon überwachten Arbeitsstand, ohne dass
+im Dateidialog zum FreeCAD-PLM-Ordner navigiert werden muss. Beim ersten
+Speichern ersetzt der Slicer den leeren Marker durch seine vollständigen
+Einstellungen. Ältere generische Stände ohne Marker ergänzt das Addon beim
+Öffnen; diese Ergänzung wird mit dem nächsten Speichern synchronisiert. Ein
+**Speichern unter** in einen anderen Ordner verlässt die Überwachung: Das Addon
+synchronisiert weiterhin ausschließlich den registrierten Pfad. Die
+Slicer-Kommandozeile bietet keine Option, den Speicherort des Projekt-Dialogs
+vorzugeben; die Projektkennzeichnung ist der verlässliche Weg, den geöffneten
+Pfad beizubehalten.
 
 ### Quellen prüfen und 3MF neu erzeugen
 
@@ -296,7 +319,12 @@ main
 Danach FreeCAD neu starten und die Workbench `FreeCAD-PLM Connector` aktivieren. Beim
 Start wird zugleich der Web-Link-Handler für Linux oder Windows eingerichtet.
 Für die Nutzung muss anschließend im Addon unter `Verbindungseinstellungen`
-die Server-URL, ein API-Token und der lokale Workspace gesetzt werden.
+die Server-URL, ein API-Token und der lokale Workspace gesetzt werden. Der
+Standard bleibt `~/FreeCAD-PLM`; eine bereits gespeicherte Einstellung wie
+`~/.freecad-plm` wird unverändert verwendet. Der Arbeitsordner darf auch ein
+anderer versteckter Ordner wie `~/.freecad` sein; der Ordnerdialog blendet
+versteckte Verzeichnisse ein. Checkouts werden dort unter
+`<server>/<projekt>/checkout-<id>/` angelegt.
 
 Die serverseitige Forgejo- und Reverse-Proxy-Konfiguration für eine Installation
 mit einem unveränderten FreeCAD ist in

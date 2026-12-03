@@ -31,6 +31,18 @@ class ConfigTests(unittest.TestCase):
     def tearDown(self):
         sys.modules.pop("FreeCAD", None)
 
+    def test_default_workspace_root_stays_unchanged(self):
+        self.assertEqual(config.DEFAULT_WORKSPACE_ROOT, "~/FreeCAD-PLM")
+        self.assertEqual(config.get_workspace_root(), "~/FreeCAD-PLM")
+
+    def test_configured_hidden_workspace_root_is_preserved(self):
+        config.set_workspace_root("/home/test/.freecad-plm")
+
+        self.assertEqual(
+            config.get_workspace_root(),
+            "/home/test/.freecad-plm",
+        )
+
     def test_cache_defaults_are_minimums(self):
         self.assertEqual(config.get_cache_max_fcstd_files(), 20)
         self.assertEqual(config.get_cache_max_projects(), 5)
