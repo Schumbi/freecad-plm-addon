@@ -139,6 +139,118 @@ class PanelTests(unittest.TestCase):
 
         self.assertIsNone(panel.selected_revision())
 
+    def _reset_markers_panel(self, part_item):
+        panel = object.__new__(PLMPanel)
+        panel.QtCore = Mock()
+        panel.QtCore.Qt.UserRole = 32
+        panel.QtGui = Mock()
+        panel.QtWidgets = Mock()
+        panel.tree_role = Mock(side_effect=lambda offset: 32 + offset)
+        panel.iter_tree_items = Mock(side_effect=lambda: iter([part_item]))
+        panel.tree_item_kind = Mock(return_value="part")
+        panel.tree_item_payload = Mock(return_value={"id": 9})
+        panel.entity_icon = Mock(return_value=object())
+        panel.remove_checkout_error_items = Mock()
+        return panel
+
+    def test_reset_checkout_tree_markers_preserves_part_expansion_and_indicator(self):
+        revision = {"id": 164, "revision_code": "R0006", "file_format": "fcstd"}
+        part_item = Mock()
+        values = {37: "P-1 · Box", 39: revision}
+        part_item.data.side_effect = lambda _column, role: values.get(role)
+        part_item.text.return_value = "P-1 · Box"
+        panel = self._reset_markers_panel(part_item)
+
+        panel.reset_checkout_tree_markers()
+
+        part_item.setExpanded.assert_not_called()
+        part_item.setChildIndicatorPolicy.assert_not_called()
+        part_item.setToolTip.assert_called_once_with(
+            0, revision_workflow_hint(revision)
+        )
+
+    def test_reset_checkout_tree_markers_keeps_tooltip_of_unloaded_part(self):
+        part_item = Mock()
+        values = {37: "P-1 · Box"}
+        part_item.data.side_effect = lambda _column, role: values.get(role)
+        part_item.text.return_value = "P-1 · Box"
+        panel = self._reset_markers_panel(part_item)
+
+        panel.reset_checkout_tree_markers()
+
+        part_item.setToolTip.assert_not_called()
+
+    def test_refresh_after_checkin_reloads_affected_project_and_part(self):
+        panel = object.__new__(PLMPanel)
+        project_item, part_item = Mock(), Mock()
+        calls = []
+        panel.select_project_by_id = Mock(
+            side_effect=lambda *_args, **_kwargs: calls.append("select_project_by_id")
+        )
+        panel.find_tree_item = Mock(
+            side_effect=lambda kind, entity_id, parent=None: {
+                ("project", 14): project_item,
+                ("part", 43): part_item,
+            }.get((kind, entity_id))
+        )
+        panel.load_project_parts = Mock(
+            side_effect=lambda *_args, **_kwargs: calls.append("load_project_parts")
+        )
+        panel.load_part_revisions = Mock()
+        panel.refresh_active_checkouts = Mock()
+        panel.select_revision_by_id = Mock(return_value=True)
+
+        panel.refresh_after_checkin(14, 43, 165)
+
+        self.assertEqual(calls, ["load_project_parts", "select_project_by_id"])
+        panel.select_project_by_id.assert_called_once_with(14)
+        panel.load_project_parts.assert_called_once_with(project_item, force=True)
+        panel.load_part_revisions.assert_called_once_with(part_item, force=True)
+        panel.refresh_active_checkouts.assert_called_once_with()
+        panel.select_revision_by_id.assert_called_once_with(165)
+        part_item.setExpanded.assert_called_once_with(True)
+
+    def test_refresh_after_checkin_without_revision_expands_and_selects_part(self):
+        panel = object.__new__(PLMPanel)
+        project_item, part_item = Mock(), Mock()
+        panel.find_tree_item = Mock(
+            side_effect=lambda kind, entity_id, parent=None: {
+                ("project", 14): project_item,
+                ("part", 43): part_item,
+            }.get((kind, entity_id))
+        )
+        panel.select_project_by_id = Mock()
+        panel.load_project_parts = Mock()
+        panel.load_part_revisions = Mock()
+        panel.refresh_active_checkouts = Mock()
+        panel.select_revision_by_id = Mock()
+        panel.select_part_by_id = Mock()
+
+        panel.refresh_after_checkin(14, 43)
+
+        panel.load_part_revisions.assert_called_once_with(part_item, force=True)
+        panel.refresh_active_checkouts.assert_called_once_with()
+        panel.select_revision_by_id.assert_not_called()
+        part_item.setExpanded.assert_called_once_with(True)
+        panel.select_part_by_id.assert_called_once_with(43)
+
+    def test_refresh_after_checkin_without_project_item_only_refreshes_checkouts(self):
+        panel = object.__new__(PLMPanel)
+        panel.find_tree_item = Mock(return_value=None)
+        panel.select_project_by_id = Mock()
+        panel.load_project_parts = Mock()
+        panel.load_part_revisions = Mock()
+        panel.refresh_active_checkouts = Mock()
+        panel.select_revision_by_id = Mock(return_value=True)
+
+        panel.refresh_after_checkin(14, 43, 165)
+
+        panel.select_project_by_id.assert_not_called()
+        panel.load_project_parts.assert_not_called()
+        panel.load_part_revisions.assert_not_called()
+        panel.refresh_active_checkouts.assert_called_once_with()
+        panel.select_revision_by_id.assert_called_once_with(165)
+
     def test_current_checkout_is_marked_on_part_and_revision_row(self):
         panel = object.__new__(PLMPanel)
         panel.server_checkouts = [{

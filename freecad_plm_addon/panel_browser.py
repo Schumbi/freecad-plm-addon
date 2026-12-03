@@ -261,11 +261,8 @@ class PanelBrowserMixin:
             item.setIcon(0, self.entity_icon(self.tree_item_kind(item), self.tree_item_payload(item)))
             if self.tree_item_kind(item) == "part":
                 revision = item.data(0, self.tree_role(7))
-                item.setToolTip(0, revision_workflow_hint(revision) if isinstance(revision, dict) else "Keine Revision vorhanden.")
-                item.setChildIndicatorPolicy(
-                    self.QtWidgets.QTreeWidgetItem.DontShowIndicator
-                )
-                item.setExpanded(False)
+                if isinstance(revision, dict):
+                    item.setToolTip(0, revision_workflow_hint(revision))
             else:
                 item.setToolTip(0, revision_workflow_hint(self.tree_item_payload(item) or {}))
 
@@ -368,6 +365,36 @@ class PanelBrowserMixin:
             checkout_items[checkout_id] = revision_item
         self.checkout_tree_items = checkout_items
         return checkout_items
+
+    def refresh_after_checkin(self, project_id, part_id, revision_id=None):
+        """Aktualisiert nach einem Check-in gezielt das betroffene Projekt."""
+        project_item = (
+            self.find_tree_item("project", project_id)
+            if project_id is not None
+            else None
+        )
+        if project_item is not None:
+            # Erst laden, dann auswählen: Das Aufklappen einer noch nicht
+            # geladenen Projektzeile würde sonst einen asynchronen Ladevorgang
+            # starten, der die Teilzeilen später erneut neu aufbaut.
+            self.load_project_parts(project_item, force=True)
+            self.select_project_by_id(project_id)
+        part_item = (
+            self.find_tree_item("part", part_id, project_item)
+            if part_id is not None and project_item is not None
+            else None
+        )
+        if part_item is not None:
+            self.load_part_revisions(part_item, force=True)
+        self.refresh_active_checkouts()
+        if revision_id is not None and self.select_revision_by_id(revision_id):
+            if part_item is not None:
+                part_item.setExpanded(True)
+        elif part_item is not None:
+            # Ohne Root-Revision (z. B. nur referenzierte Dateien geändert)
+            # bleibt die neue Revisionsliste sonst unsichtbar.
+            part_item.setExpanded(True)
+            self.select_part_by_id(part_id)
 
     def capture_tree_state(self):
         expanded = {"project": set(), "part": set()}

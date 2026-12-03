@@ -39,13 +39,22 @@ class CheckinFlowTests(unittest.TestCase):
             client.checkin_files.side_effect = upload
             panel = SimpleNamespace(
                 active_checkout_id=lambda: 7, active_checkout_dir=root, active_checkout_root_path=path,
+                active_checkout={
+                    "id": 7,
+                    "project": {"id": 14},
+                    "part": {"id": 43},
+                },
                 checkout_document_names=['Part'], widget=None, QtCore=None,
                 QtWidgets=SimpleNamespace(),
                 ask_checkin_review=Mock(return_value='Neue Farbe' if accepted else None),
                 checkout_state_timer=Mock(), client=lambda: client, set_status=Mock(),
-                reset_active_checkout=Mock(), refresh_revisions=Mock(), refresh_active_checkouts=Mock(),
+                reset_active_checkout=Mock(), refresh_after_checkin=Mock(),
+                refresh_revisions=Mock(), refresh_active_checkouts=Mock(),
                 select_revision_by_id=Mock(), offer_cancel_unchanged_checkout=Mock(),
             )
+            def reset_active_checkout():
+                panel.active_checkout = None
+            panel.reset_active_checkout = Mock(side_effect=reset_active_checkout)
             def background(*args, **_kwargs):
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     return executor.submit(args[4]).result()
@@ -62,6 +71,12 @@ class CheckinFlowTests(unittest.TestCase):
         client.checkin_files.assert_called_once()
         panel.reset_active_checkout.assert_called_once()
         close.assert_called_once()
+
+    def test_success_refreshes_affected_project_after_reset(self):
+        panel, _client, _close = self.run_checkin()
+        panel.refresh_after_checkin.assert_called_once_with(14, 43, 11)
+        panel.refresh_revisions.assert_not_called()
+        panel.select_revision_by_id.assert_not_called()
 
     def test_cancelled_comment_does_not_upload_or_change_working_file(self):
         panel, client, close = self.run_checkin(accepted=False)

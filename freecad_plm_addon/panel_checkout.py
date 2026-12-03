@@ -524,12 +524,15 @@ class PanelCheckoutMixin:
                 return
 
             closed, close_failed = fcstd.close_documents(self.checkout_document_names)
+            active_checkout = self.active_checkout if isinstance(self.active_checkout, dict) else {}
+            active_project = active_checkout.get("project") or {}
+            active_part = active_checkout.get("part") or {}
+            project_id = active_project.get("id")
+            part_id = active_part.get("id")
             self.reset_active_checkout()
-            self.refresh_revisions()
             revision = response.get("revision") if isinstance(response, dict) else None
-            if isinstance(revision, dict) and revision.get("id") is not None:
-                self.select_revision_by_id(revision["id"])
-            self.refresh_active_checkouts()
+            revision_id = revision.get("id") if isinstance(revision, dict) else None
+            self.refresh_after_checkin(project_id, part_id, revision_id)
         except ConflictError as exc:
             self.refresh_active_checkouts()
             self.set_status(checkin_conflict_text(exc))
