@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.15 – 2026-12-03
 
+- Nach einem Check-in lädt der Projektbaum gezielt die betroffenen Teile und
+  Revisionen neu. Die neue Root-Revision wird ausgewählt und aufgeklappt;
+  vorhandene Aufklapp-Indikatoren und Tooltips bleiben erhalten.
 - Neu erzeugte Druckprojekt-3MF werden als Slicer-Projekt gekennzeichnet.
   Bambu Studio und OrcaSlicer verwenden dadurch den von FreeCAD-PLM
   überwachten Pfad als Projektpfad; `Strg+S` speichert direkt dorthin, statt
