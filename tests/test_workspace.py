@@ -1,25 +1,33 @@
 import json
+import hashlib
 import struct
 import os
 import tempfile
 import unittest
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from freecad_plm_addon.errors import WorkspaceError
 from freecad_plm_addon.workspace import (
+    append_checkout_upload,
     archive_import_source_dir,
     archived_import_dir,
     build_checkout_metadata,
     checkin_upload_copies,
     build_project_import_zip,
     changed_manifest_files,
+    checkout_document_baseline,
+    checkout_metadata_document_mode,
+    checkout_path_conflicts,
     collect_project_fcstd_files,
     checkout_dir,
+    document_candidates,
     download_manifest_files,
     delete_checkout_manifest_file,
+    ensure_checkout_document_baseline,
+    ensure_checkout_document_files,
     ensure_checkout_metadata,
     ensure_checkout_manifest_files,
     fcstd_technical_hashes,
@@ -29,6 +37,7 @@ from freecad_plm_addon.workspace import (
     readonly_revision_dir,
     removable_manifest_files,
     root_file_path,
+    safe_document_path,
     safe_join,
     safe_download_filename,
     server_slug,
@@ -38,6 +47,7 @@ from freecad_plm_addon.workspace import (
     technically_changed_manifest_files,
     touch_directory,
     update_changed_files_plm_revisions,
+    validate_checkout_manifest,
     write_checkout_metadata,
     write_manifest,
 )
@@ -953,6 +963,375 @@ class WorkspaceTests(unittest.TestCase):
             metadata = build_checkout_metadata(manifest, tmp)
             with patch("freecad_plm_addon.workspace._hash_zip_members", side_effect=AssertionError("BREP must not be read")):
                 self.assertEqual(technically_changed_manifest_files(manifest, metadata, tmp), [])
+
+
+class CheckoutDocumentTests(unittest.TestCase):
+    def document(self, relative_path, content=b"font", **overrides):
+        return {
+            "path": relative_path,
+            "document_id": overrides.get("document_id", 17),
+            "version_id": overrides.get("version_id", 33),
+            "version_number": overrides.get("version_number", 2),
+            "filename": PurePosixPath(relative_path).name,
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size_bytes": len(content),
+            "download_url": "https://plm.example/api/document-versions/33/file/",
+        }
+
+    def test_safe_document_path_rejects_unsafe_or_long_paths(self):
+        self.assertEqual(str(safe_document_path("fonts/Logo.ttf")), "fonts/Logo.ttf")
+        for path in ("", "/abs", "../x", "a/", "a//b", "a/./b", "x" * 256, "a/" + "b" * 256):
+            with self.subTest(path=path):
+                with self.assertRaises(WorkspaceError):
+                    safe_document_path(path)
+
+    def test_checkout_manifest_document_modes(self):
+        from freecad_plm_addon.workspace import checkout_manifest_documents
+        self.assertEqual(checkout_manifest_documents({"files": []}), ("legacy", []))
+        self.assertEqual(
+            checkout_manifest_documents(
+                {"files": [], "documents_pinned": False, "documents": []}
+            ),
+            ("unpinned", []),
+        )
+        documents = [self.document("fonts/Logo.ttf")]
+        mode, parsed = checkout_manifest_documents(
+            {"files": [], "documents_pinned": True, "documents": documents}
+        )
+        self.assertEqual(mode, "pinned")
+        self.assertEqual([item["path"] for item in parsed], ["fonts/Logo.ttf"])
+
+    def test_checkout_manifest_rejects_non_boolean_documents_pinned(self):
+        from freecad_plm_addon.workspace import checkout_manifest_documents
+        for value in ("yes", 0, 1, None):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    WorkspaceError, "documents_pinned muss true oder false sein"
+                ):
+                    checkout_manifest_documents(
+                        {
+                            "files": [],
+                            "documents_pinned": value,
+                            "documents": [],
+                        }
+                    )
+
+    def test_checkout_manifest_rejects_document_limits(self):
+        from unittest.mock import patch
+        from freecad_plm_addon.workspace import checkout_manifest_documents
+        documents = [self.document("a.ttf"), self.document("b.ttf")]
+        manifest = {"files": [], "documents_pinned": True, "documents": documents}
+        with patch("freecad_plm_addon.workspace.MAX_CHECKOUT_DOCUMENTS", 1):
+            with self.assertRaisesRegex(WorkspaceError, "mehr als 1"):
+                checkout_manifest_documents(manifest)
+        with patch("freecad_plm_addon.workspace.MAX_CHECKOUT_DOCUMENTS_BYTES", 1):
+            with self.assertRaisesRegex(WorkspaceError, "2 GiB"):
+                checkout_manifest_documents(manifest)
+
+    def test_validate_checkout_manifest_rejects_revision_and_prefix_conflicts(self):
+        revision = {"path": "fonts/Logo.ttf", "sha256": "a" * 64}
+        manifest = {
+            "files": [revision],
+            "documents_pinned": True,
+            "documents": [self.document("fonts/Logo.ttf")],
+        }
+        with self.assertRaisesRegex(WorkspaceError, "kollidiert"):
+            validate_checkout_manifest(manifest)
+        manifest = {
+            "files": [{"path": "fonts", "sha256": "a" * 64}],
+            "documents_pinned": True,
+            "documents": [self.document("fonts/Logo.ttf")],
+        }
+        with self.assertRaisesRegex(WorkspaceError, "kollidiert"):
+            validate_checkout_manifest(manifest)
+        self.assertEqual(
+            checkout_path_conflicts(["A.FCStd"], ["a.fcstd"]),
+            ["a.fcstd", "A.FCStd"],
+        )
+
+    def test_ensure_checkout_document_files_downloads_and_checks_size(self):
+        class FakeClient:
+            def __init__(self, content=b"font"):
+                self.content = content
+                self.calls = []
+
+            def download_project_document(self, version_id, target_path, sha256):
+                self.calls.append((version_id, Path(target_path), sha256))
+                Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(target_path).write_bytes(self.content)
+
+        manifest = {
+            "files": [],
+            "documents_pinned": True,
+            "documents": [self.document("fonts/Logo.ttf")],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeClient()
+            downloaded = ensure_checkout_document_files(client, manifest, tmp)
+            self.assertEqual(downloaded, [Path(tmp) / "files" / "fonts" / "Logo.ttf"])
+            self.assertEqual(downloaded[0].read_bytes(), b"font")
+            self.assertEqual(client.calls[0][0], 33)
+
+            # Existing local files are never overwritten, even on resume.
+            downloaded[0].write_bytes(b"local change")
+            self.assertEqual(ensure_checkout_document_files(client, manifest, tmp), [])
+            self.assertEqual(downloaded[0].read_bytes(), b"local change")
+
+    def test_ensure_checkout_document_files_rejects_hash_and_size_mismatch(self):
+        class FakeClient:
+            def __init__(self, content):
+                self.content = content
+
+            def download_project_document(self, _version_id, target_path, _sha256):
+                Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(target_path).write_bytes(self.content)
+
+        manifest = {
+            "files": [],
+            "documents_pinned": True,
+            "documents": [self.document("fonts/Logo.ttf")],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(WorkspaceError, "SHA-256 oder Dateigröße"):
+                ensure_checkout_document_files(FakeClient(b"xx"), manifest, tmp)
+            self.assertFalse((Path(tmp) / "files" / "fonts" / "Logo.ttf").exists())
+
+    def test_build_checkout_metadata_records_server_baseline_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            part = root / "files" / "part.FCStd"
+            part.parent.mkdir()
+            WorkspaceTests.make_fcstd(self, part)
+            font = root / "files" / "fonts" / "Logo.ttf"
+            font.parent.mkdir(parents=True)
+            font.write_bytes(b"font")
+            manifest = {
+                "files": [{"path": "part.FCStd", "revision_id": 10, "sha256": sha256_file(part), "is_root": True}],
+                "documents_pinned": True,
+                "documents": [self.document("fonts/Logo.ttf")],
+            }
+            metadata = build_checkout_metadata(manifest, tmp)
+            self.assertTrue(metadata["documents_pinned"])
+            self.assertEqual(
+                metadata["documents"],
+                [{
+                    "path": "fonts/Logo.ttf",
+                    "document_id": 17,
+                    "version_id": 33,
+                    "sha256": hashlib.sha256(b"font").hexdigest(),
+                    "size_bytes": 4,
+                }],
+            )
+            font.write_bytes(b"locally changed font")
+            metadata["uploads"] = [{"path": "fonts/Logo.ttf", "sha256": "x"}]
+            merged = merge_checkout_metadata(manifest, metadata, tmp)
+            self.assertEqual(merged["documents"], metadata["documents"])
+            self.assertEqual(merged["uploads"], metadata["uploads"])
+
+    def test_legacy_checkout_metadata_keeps_missing_document_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "files" / "part.FCStd"
+            part.parent.mkdir()
+            WorkspaceTests.make_fcstd(self, part)
+            manifest = {"files": [{"path": "part.FCStd", "revision_id": 10, "sha256": sha256_file(part)}]}
+            metadata = build_checkout_metadata(manifest, tmp)
+            self.assertNotIn("documents", metadata)
+            self.assertNotIn("documents_pinned", metadata)
+            self.assertEqual(checkout_metadata_document_mode(metadata), "legacy")
+
+    def test_ensure_checkout_document_baseline_uses_manifest_not_local_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            font = Path(tmp) / "files" / "fonts" / "Logo.ttf"
+            font.parent.mkdir(parents=True)
+            font.write_bytes(b"local change")
+            manifest = {
+                "files": [],
+                "documents_pinned": True,
+                "documents": [self.document("fonts/Logo.ttf")],
+            }
+            metadata = {"version": 6, "files": []}
+            ensure_checkout_document_baseline(manifest, metadata, tmp)
+            stored = json.loads((Path(tmp) / "checkout.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored["documents"], checkout_document_baseline(manifest["documents"]))
+            self.assertNotEqual(stored["documents"][0]["sha256"], sha256_file(font))
+
+    def test_document_candidates_classifies_changed_new_deleted_and_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = root / "files"
+            files.mkdir(parents=True)
+            changed = files / "fonts" / "Changed.ttf"
+            changed.parent.mkdir()
+            changed.write_bytes(b"old")
+            baseline_changed = self.document("fonts/Changed.ttf", b"old")
+            baseline_deleted = self.document("fonts/Missing.ttf", b"missing")
+            baseline_cad = self.document("parts/Pinned.step", b"step")
+            (files / "parts").mkdir()
+            (files / "parts" / "Pinned.step").write_bytes(b"step changed")
+            (files / "notes.pdf").write_bytes(b"%PDF")
+            (files / "Modell.20261216-100331.FCBak").write_bytes(b"backup")
+            (files / "New.step").write_bytes(b"STEP")
+            (files / "draft.tmp").write_bytes(b"tmp")
+            (files / "backup~").write_bytes(b"backup")
+            (files / ".hidden").write_bytes(b"hidden")
+            (files / ".secret").mkdir()
+            (files / ".secret" / "x.txt").write_bytes(b"hidden")
+            os.symlink(files / "notes.pdf", files / "link.pdf")
+            changed.write_bytes(b"new")
+            manifest = {
+                "files": [{"path": "part.FCStd", "sha256": "a" * 64}],
+                "documents_pinned": True,
+                "documents": [],
+            }
+            metadata = {
+                "version": 6,
+                "files": [],
+                "documents_pinned": True,
+                "documents": [
+                    checkout_document_baseline([baseline_changed])[0],
+                    checkout_document_baseline([baseline_deleted])[0],
+                    checkout_document_baseline([baseline_cad])[0],
+                ],
+            }
+            candidates = document_candidates(manifest, metadata, tmp)
+            self.assertEqual([item["path"] for item in candidates["changed"]], ["fonts/Changed.ttf", "parts/Pinned.step"])
+            self.assertEqual([item["path"] for item in candidates["deleted"]], ["fonts/Missing.ttf"])
+            self.assertEqual([item["path"] for item in candidates["new"]], ["notes.pdf"])
+            self.assertEqual(candidates["ignored"], ["link.pdf"])
+
+    def test_append_checkout_upload_preserves_document_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            metadata = {
+                "version": 6,
+                "files": [],
+                "documents_pinned": True,
+                "documents": [checkout_document_baseline([self.document("fonts/Logo.ttf")])[0]],
+            }
+            write_checkout_metadata(tmp, metadata)
+            append_checkout_upload(
+                metadata,
+                tmp,
+                "fonts/Logo.ttf",
+                "b" * 64,
+                {"id": 44, "number": 3},
+            )
+            stored = json.loads((Path(tmp) / "checkout.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored["documents"], metadata["documents"])
+            self.assertEqual(stored["uploads"][0]["version_id"], 44)
+            self.assertEqual(stored["uploads"][0]["version_number"], 3)
+
+    def test_upload_journal_suppresses_uploaded_pinned_and_new_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = root / "files"
+            pinned = files / "fonts" / "Changed.ttf"
+            pinned.parent.mkdir(parents=True)
+            pinned.write_bytes(b"uploaded content")
+            new_file = files / "notes.pdf"
+            new_file.write_bytes(b"%PDF uploaded")
+            manifest = {"files": [], "documents_pinned": True, "documents": []}
+            metadata = {
+                "version": 6,
+                "files": [],
+                "documents_pinned": True,
+                "documents": [checkout_document_baseline([
+                    self.document("fonts/Changed.ttf", b"server baseline")
+                ])[0]],
+            }
+            write_checkout_metadata(root, metadata)
+            append_checkout_upload(
+                metadata,
+                root,
+                "fonts/Changed.ttf",
+                sha256_file(pinned),
+                {"id": 71, "number": 2},
+            )
+            append_checkout_upload(
+                metadata,
+                root,
+                "notes.pdf",
+                sha256_file(new_file),
+                {"id": 72, "number": 1},
+            )
+            baseline_before = json.loads(json.dumps(metadata["documents"]))
+            uploads_before = json.loads(json.dumps(metadata["uploads"]))
+
+            candidates = document_candidates(manifest, metadata, root)
+
+            self.assertEqual(candidates["changed"], [])
+            self.assertEqual(candidates["new"], [])
+            self.assertEqual(metadata["documents"], baseline_before)
+            self.assertEqual(metadata["uploads"], uploads_before)
+
+            # Any further content change becomes visible again.
+            pinned.write_bytes(b"changed after upload")
+            new_file.write_bytes(b"%PDF changed after upload")
+            candidates = document_candidates(manifest, metadata, root)
+            self.assertEqual(
+                [item["path"] for item in candidates["changed"]],
+                ["fonts/Changed.ttf"],
+            )
+            self.assertEqual(
+                [item["path"] for item in candidates["new"]],
+                ["notes.pdf"],
+            )
+
+    def test_upload_journal_is_bound_to_the_same_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = root / "files"
+            pinned = files / "fonts" / "Changed.ttf"
+            pinned.parent.mkdir(parents=True)
+            pinned.write_bytes(b"same uploaded content")
+            metadata = {
+                "version": 6,
+                "files": [],
+                "documents_pinned": True,
+                "documents": [checkout_document_baseline([
+                    self.document("fonts/Changed.ttf", b"server baseline")
+                ])[0]],
+                "uploads": [
+                    {
+                        "path": "fonts/Other.ttf",
+                        "sha256": sha256_file(pinned),
+                    }
+                ],
+            }
+            candidates = document_candidates(
+                {"files": [], "documents_pinned": True, "documents": []},
+                metadata,
+                root,
+            )
+            self.assertEqual(
+                [item["path"] for item in candidates["changed"]],
+                ["fonts/Changed.ttf"],
+            )
+
+    def test_upload_journal_ignores_malformed_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = root / "files"
+            pinned = files / "fonts" / "Changed.ttf"
+            pinned.parent.mkdir(parents=True)
+            pinned.write_bytes(b"uploaded content")
+            metadata = {
+                "version": 6,
+                "files": [],
+                "documents_pinned": True,
+                "documents": [checkout_document_baseline([
+                    self.document("fonts/Changed.ttf", b"server baseline")
+                ])[0]],
+                "uploads": [None, "x", {}, {"path": None}, {"sha256": "a" * 64}],
+            }
+            candidates = document_candidates(
+                {"files": [], "documents_pinned": True, "documents": []},
+                metadata,
+                root,
+            )
+            self.assertEqual(
+                [item["path"] for item in candidates["changed"]],
+                ["fonts/Changed.ttf"],
+            )
 
 
 if __name__ == "__main__":

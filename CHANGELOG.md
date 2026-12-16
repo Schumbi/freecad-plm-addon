@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.16 – 2026-12-16
+
+- Checkout lädt gepinnte Projektdateien (Schriften, SVGs, sonstige Dateien)
+  versionsfest nach `checkout-<id>/files/<pfad>` und prüft SHA-256 sowie
+  Dateigröße. Kollisionen mit Revisionspfaden, Präfixe, Symlinks und
+  vorhandene unbekannte Dateien werden abgelehnt beziehungsweise nicht
+  überschrieben; Grenzen 10.000 Dateien und 2 GiB.
+- `checkout.json` speichert die unveränderliche Server-Baseline
+  (`documents`, `documents_pinned`) und ein optionales Upload-Journal
+  (`uploads`), ohne die bestehende v6-Struktur zu brechen.
+- Check-in-Dialog bietet eine getrennte, standardmäßig leere Auswahl neuer und
+  geänderter Projektdateien. Uploads laufen vor dem CAD-Check-in, sind sofort
+  sichtbar und werden bei Teilfehlern mit Erfolgen/Ausstehendem gemeldet; der
+  Checkout bleibt aktiv und der CAD-Check-in wird nicht gesendet.
+- Lokal gelöschte Projektdateien werden nur angezeigt und nicht auf dem Server
+  gelöscht. Ältere Server und Alt-Checkouts ohne Baseline bleiben im
+  CAD-Ablauf nutzbar; das Addon meldet den eingeschränkten Modus.
+- README dokumentiert Projektdateien im Checkout, relative Fontpfade für
+  Draft ShapeString, Grenzen und die Mindest-Addon-Version.
+
 ## 0.1.15 – 2026-12-03
 
 - Nach einem Check-in lädt der Projektbaum gezielt die betroffenen Teile und

@@ -59,9 +59,17 @@ class PLMClient:
     def get_project_document(self, document_id):
         return self._json("GET", f"/api/documents/{document_id}/")["document"]
 
-    def upload_project_document(self, project_id, file_path, relative_path):
-        return self._multipart(f"/api/projects/{project_id}/documents/", {"path": relative_path},
-                               "file", Path(file_path), "application/octet-stream")
+    def upload_project_document(self, project_id, file_path, relative_path, note=""):
+        fields = {"path": relative_path}
+        if note:
+            fields["note"] = note
+        return self._multipart(
+            f"/api/projects/{project_id}/documents/",
+            fields,
+            "file",
+            Path(file_path),
+            "application/octet-stream",
+        )
 
     def download_project_document(self, version_id, target_path, sha256):
         return self.download_revision_file(

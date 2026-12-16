@@ -51,7 +51,14 @@ from freecad_plm_addon.panel import (
     unchanged_checkout_text,
 )
 from freecad_plm_addon.errors import ConflictError
-from freecad_plm_addon.panel_helpers import revision_number_sort_key
+from freecad_plm_addon.panel_helpers import (
+    checkout_has_changes,
+    document_candidate_label,
+    document_candidate_status_label,
+    document_upload_result_text,
+    document_upload_warning_text,
+    revision_number_sort_key,
+)
 from freecad_plm_addon.panel_state import (
     workspace_browse_start,
     workspace_directory_dialog,
@@ -1068,6 +1075,65 @@ class PanelTests(unittest.TestCase):
             annotations_for_revision(annotations, 7),
             [{"id": 1, "revision_id": None}, {"id": 2, "revision_id": 7}],
         )
+
+
+    def test_document_candidate_labels_and_upload_warning(self):
+        self.assertEqual(
+            document_candidate_status_label({"status": "new"}), "Neu"
+        )
+        self.assertEqual(
+            document_candidate_status_label({"status": "changed"}), "Geändert"
+        )
+        self.assertEqual(
+            document_candidate_status_label({"status": "deleted"}), "lokal entfernt"
+        )
+        self.assertEqual(
+            document_candidate_label(
+                {"path": "fonts/Logo.ttf", "status": "changed"}, "2.0 KB"
+            ),
+            "fonts/Logo.ttf · Geändert · 2.0 KB",
+        )
+        warning = document_upload_warning_text()
+        self.assertIn("sofort projektweit sichtbar", warning)
+        self.assertIn("nicht rückgängig", warning)
+        self.assertIn("abgelöst", warning)
+        result = document_upload_result_text([{"path": "a.pdf"}], [{"path": "b.pdf"}])
+        self.assertIn("1 übertragen, 1 ausstehend", result)
+        self.assertIn("Wiederholung ist sicher", result)
+        self.assertIn("nicht doppelt versioniert", result)
+
+    def test_checkout_has_changes_detects_new_project_file(self):
+        from freecad_plm_addon.workspace import (
+            build_checkout_metadata,
+            sha256_file,
+            write_checkout_metadata,
+            write_manifest,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            part = root / "files" / "part.step"
+            part.parent.mkdir()
+            part.write_bytes(b"part")
+            manifest = {
+                "files": [
+                    {
+                        "path": "part.step",
+                        "revision_id": 10,
+                        "file_format": "step",
+                        "sha256": sha256_file(part),
+                        "is_root": True,
+                    }
+                ],
+                "documents_pinned": True,
+                "documents": [],
+            }
+            write_manifest(root, manifest)
+            metadata = build_checkout_metadata(manifest, root)
+            write_checkout_metadata(root, metadata)
+            self.assertFalse(checkout_has_changes(manifest, metadata, root))
+            (root / "files" / "notes.pdf").write_bytes(b"%PDF")
+            self.assertTrue(checkout_has_changes(manifest, metadata, root))
 
 
 if __name__ == "__main__":

@@ -1,13 +1,21 @@
 """Read-only opening, checkout, check-in and workspace files."""
 
-from .errors import ConflictError, PLMError
+from pathlib import Path
+
+from .errors import ConflictError, PLMError, WorkspaceError
 from .background_work import run_background_work
 from .workspace import (
+    append_checkout_upload,
     build_checkout_metadata,
     checkin_upload_copies,
     checkout_dir,
+    checkout_metadata_document_mode,
     delete_checkout_manifest_file,
+    document_candidates,
+    document_upload_copies,
     download_manifest_files,
+    ensure_checkout_document_baseline,
+    ensure_checkout_document_files,
     ensure_checkout_manifest_files,
     ensure_checkout_metadata,
     merge_checkout_metadata,
@@ -17,8 +25,10 @@ from .workspace import (
     removable_manifest_files,
     root_file_path,
     safe_join,
+    sha256_file,
     technically_changed_manifest_files,
     touch_directory,
+    validate_checkout_manifest,
     write_checkout_metadata,
     write_manifest,
 )
@@ -31,6 +41,10 @@ from .panel_helpers import (
     checkout_guard_action,
     checkout_label,
     checkout_project_code,
+    document_candidate_label,
+    document_candidate_status_label,
+    document_upload_result_text,
+    document_upload_warning_text,
     format_bytes,
     compact_revision_summary,
     part_label,
@@ -162,8 +176,10 @@ class PanelCheckoutMixin:
             manifest = manifest_response.get("manifest", manifest_response)
 
         target_dir = checkout_dir(workspace_root, server_url, project_code, checkout_id)
+        document_mode, _documents = validate_checkout_manifest(manifest)
         write_manifest(target_dir, manifest)
         downloaded = ensure_checkout_manifest_files(client, manifest, target_dir)
+        document_downloads = ensure_checkout_document_files(client, manifest, target_dir)
         write_checkout_metadata(target_dir, build_checkout_metadata(manifest, target_dir))
         root_path = root_file_path(manifest, target_dir)
 
@@ -190,6 +206,8 @@ class PanelCheckoutMixin:
         return {
             "root_path": root_path,
             "downloaded": downloaded,
+            "documents_downloaded": document_downloads,
+            "document_mode": document_mode,
             "closed_readonly": closed,
             "checkout": self.active_checkout,
         }
@@ -209,7 +227,13 @@ class PanelCheckoutMixin:
         added_path = added_file.get("path") or ""
         if not updated_manifest.get("files") or not added_path:
             raise RuntimeError("Server-Antwort enthält keine hinzugefügte Datei.")
+        validate_checkout_manifest(updated_manifest)
         downloaded = ensure_checkout_manifest_files(
+            self.client(),
+            updated_manifest,
+            self.active_checkout_dir,
+        )
+        document_downloads = ensure_checkout_document_files(
             self.client(),
             updated_manifest,
             self.active_checkout_dir,
@@ -233,6 +257,7 @@ class PanelCheckoutMixin:
         return {
             "added_path": added_path,
             "downloaded": downloaded,
+            "documents_downloaded": document_downloads,
             "local_path": local_path,
         }
 
@@ -298,6 +323,13 @@ class PanelCheckoutMixin:
             f"FreeCAD-PLM Checkout geöffnet: {root_path} ({len(downloaded)} Datei(en))"
         )
         message = f"Checkout geöffnet ({len(downloaded)} Datei(en))"
+        document_mode = result.get("document_mode")
+        if document_mode == "legacy":
+            message = f"{message}. Server unterstützt Projektdateien im Checkout nicht."
+        elif document_mode == "unpinned":
+            message = f"{message}. Dieser ältere Checkout hat keine Projektdatei-Baseline."
+        elif result.get("documents_downloaded"):
+            message = f"{message}; Projektdateien: {len(result['documents_downloaded'])}."
         if closed:
             message = f"{message}; read-only geschlossen: {len(closed)}"
         self.set_status(message)
@@ -408,9 +440,14 @@ class PanelCheckoutMixin:
             manifest = response_manifest(checkout.get("manifest"))
             if manifest is None:
                 manifest = response_manifest(client.get_checkout_manifest(checkout_id))
+            document_mode, _documents = validate_checkout_manifest(manifest)
             write_manifest(target_dir, manifest)
             downloaded = ensure_checkout_manifest_files(client, manifest, target_dir)
-            ensure_checkout_metadata(manifest, target_dir)
+            document_downloads = ensure_checkout_document_files(
+                client, manifest, target_dir
+            )
+            metadata = ensure_checkout_metadata(manifest, target_dir)
+            ensure_checkout_document_baseline(manifest, metadata, target_dir)
             root_path = root_file_path(manifest, target_dir)
 
             before_documents = fcstd.document_names()
@@ -439,6 +476,12 @@ class PanelCheckoutMixin:
             f"FreeCAD-PLM Checkout wieder geöffnet: {root_path} ({len(downloaded)} ergänzt)"
         )
         message = f"Checkout wieder geöffnet ({len(downloaded)} ergänzt)"
+        if document_downloads:
+            message = f"{message}; Projektdateien: {len(document_downloads)}"
+        if document_mode == "legacy":
+            message = f"{message}. Server unterstützt Projektdateien im Checkout nicht."
+        elif document_mode == "unpinned":
+            message = f"{message}. Dieser ältere Checkout hat keine Projektdatei-Baseline."
         closed = len(closed_readonly) + len(closed_checkout)
         if closed:
             message = f"{message}; vorher geschlossen: {closed}"
@@ -491,16 +534,69 @@ class PanelCheckoutMixin:
                 ),
                 track_network=False,
             )
+            document_mode = checkout_metadata_document_mode(checkout_metadata)
+            document_state = {
+                "mode": document_mode,
+                "changed": [],
+                "deleted": [],
+                "new": [],
+                "ignored": [],
+            }
+            if document_mode == "pinned":
+                document_state = run_background_work(
+                    self.QtCore, self.QtWidgets, self.widget,
+                    "Prüfe Projektdateien …",
+                    lambda: document_candidates(
+                        manifest, checkout_metadata, self.active_checkout_dir,
+                    ),
+                    track_network=False,
+                )
             has_structural_changes = bool(
                 manifest.get("removed_paths") or manifest.get("added_paths")
             )
-            if not changed_files and not has_structural_changes:
+            has_document_changes = bool(
+                document_state["changed"]
+                or document_state["deleted"]
+                or document_state["new"]
+            )
+            if not changed_files and not has_structural_changes and not has_document_changes:
                 self.offer_cancel_unchanged_checkout(saved_count=len(saved))
                 return
 
-            change_summary = self.ask_checkin_review(changed_files, manifest)
-            if change_summary is None:
+            review = self.ask_checkin_review(changed_files, manifest, document_state)
+            if review is None:
                 self.set_status("Einchecken abgebrochen.")
+                return
+
+            change_summary = review["summary"]
+            selected_documents = review["documents"]
+            if selected_documents:
+                upload_result = self.upload_project_documents(
+                    selected_documents,
+                    checkout_metadata,
+                    checkout_id,
+                )
+                if not upload_result["complete"]:
+                    self.set_status(upload_result["message"], level="error")
+                    return
+
+            needs_cad_checkin = bool(changed_files or has_structural_changes)
+            if not needs_cad_checkin:
+                self.refresh_active_checkouts()
+                if selected_documents:
+                    message = (
+                        "Projektdateien übertragen; Checkout bleibt aktiv. "
+                        f"Übertragen: {len(selected_documents)}."
+                    )
+                else:
+                    deleted_paths = ", ".join(
+                        item["path"] for item in document_state["deleted"]
+                    )
+                    message = (
+                        "Lokale Löschung wird nicht auf den Server übertragen: "
+                        f"{deleted_paths}. Checkout bleibt aktiv."
+                    )
+                self.set_status(message)
                 return
 
             self.set_status("Sende Check-in...", level="progress")
@@ -561,10 +657,117 @@ class PanelCheckoutMixin:
             message = f"{message} Schließen fehlgeschlagen: {', '.join(close_failed)}."
         self.set_status(message)
 
-    def ask_checkin_review(self, changed_files, manifest):
-        """Zeigt vor dem Upload die betroffenen Dateien und den Kommentar."""
+    def upload_project_documents(self, candidates, metadata, checkout_id):
+        """Upload selected project files in path order, journaling each success."""
+        active_checkout = self.active_checkout if isinstance(self.active_checkout, dict) else {}
+        project = active_checkout.get("project") or {}
+        project_id = project.get("id")
+        remaining = sorted(candidates, key=lambda item: item.get("path") or "")
+        uploaded = []
+        if project_id is None:
+            return {
+                "complete": False,
+                "uploaded": uploaded,
+                "pending": remaining,
+                "message": "Projekt des aktiven Checkouts fehlt. Check-in nicht gesendet.",
+            }
+        client = self.client()
+        while remaining:
+            item = remaining[0]
+            local_path = item.get("local_path")
+            try:
+                source = Path(local_path) if local_path is not None else None
+                if source is None or source.is_symlink() or not source.is_file():
+                    raise WorkspaceError(
+                        f"Projektdatei ist keine reguläre Datei: {item.get('path')}"
+                    )
+                digest = sha256_file(source)
+                size_bytes = source.stat().st_size
+            except Exception as exc:
+                return {
+                    "complete": False,
+                    "uploaded": uploaded,
+                    "pending": remaining,
+                    "message": (
+                        f"{document_upload_result_text(uploaded, remaining)} {exc}"
+                    ),
+                }
+            if digest != item.get("sha256") or size_bytes != item.get("size_bytes"):
+                answer = self.QtWidgets.QMessageBox.question(
+                    self.widget,
+                    "Projektdatei geändert",
+                    (
+                        f"{item.get('path')} wurde seit der Auswahl geändert.\n\n"
+                        "Aktuellen Inhalt hochladen?"
+                    ),
+                    self.QtWidgets.QMessageBox.Yes | self.QtWidgets.QMessageBox.No,
+                    self.QtWidgets.QMessageBox.No,
+                )
+                if answer != self.QtWidgets.QMessageBox.Yes:
+                    return {
+                        "complete": False,
+                        "uploaded": uploaded,
+                        "pending": remaining,
+                        "message": document_upload_result_text(uploaded, remaining),
+                    }
+                item = {**item, "sha256": digest, "size_bytes": size_bytes}
+
+            try:
+                with document_upload_copies([item]) as copies:
+                    response = client.upload_project_document(
+                        project_id,
+                        copies[0]["local_path"],
+                        item["path"],
+                    )
+                version = response.get("version") if isinstance(response, dict) else None
+                append_checkout_upload(
+                    metadata,
+                    self.active_checkout_dir,
+                    item["path"],
+                    item["sha256"],
+                    version or {},
+                )
+            except (PLMError, WorkspaceError, OSError) as exc:
+                return {
+                    "complete": False,
+                    "uploaded": uploaded,
+                    "pending": remaining,
+                    "message": (
+                        f"{document_upload_result_text(uploaded, remaining)} {exc}"
+                    ),
+                }
+            except Exception as exc:
+                return {
+                    "complete": False,
+                    "uploaded": uploaded,
+                    "pending": remaining,
+                    "message": (
+                        f"{document_upload_result_text(uploaded, remaining)} {exc}"
+                    ),
+                }
+            uploaded.append(item)
+            remaining.pop(0)
+        return {
+            "complete": True,
+            "uploaded": uploaded,
+            "pending": [],
+            "message": f"Projektdateien übertragen: {len(uploaded)}.",
+        }
+
+    def ask_checkin_review(self, changed_files, manifest, document_state=None):
+        """Show CAD revisions and an initially unchecked project file selection."""
+        document_state = document_state or {}
+        document_items = list(document_state.get("changed") or [])
+        document_items.extend(document_state.get("new") or [])
+        document_items.extend(document_state.get("deleted") or [])
+        document_items.sort(key=lambda item: item.get("path") or "")
+        added = list(manifest.get("added_paths") or [])
+        removed = list(manifest.get("removed_paths") or [])
+        needs_cad = bool(changed_files or added or removed)
+
         dialog = self.QtWidgets.QDialog(self.widget)
         dialog.setWindowTitle("Revision einchecken")
+        dialog.setMinimumWidth(620)
         layout = self.QtWidgets.QVBoxLayout(dialog)
         intro = self.QtWidgets.QLabel(
             f"{compact_revision_summary(self.active_checkout or {})}\n"
@@ -586,14 +789,70 @@ class PanelCheckoutMixin:
             if size:
                 text = f"{text} · {size}"
             listing.addItem(text)
-        added = list(manifest.get("added_paths") or [])
-        removed = list(manifest.get("removed_paths") or [])
         for path in added:
             listing.addItem(f"{path} · Neu")
         for path in removed:
             listing.addItem(f"{path} · Entfernt")
-        listing.setMinimumHeight(140)
+        listing.setMinimumHeight(120)
         layout.addWidget(listing, 1)
+
+        selection = None
+        checked_items = []
+        if document_items:
+            layout.addWidget(self.QtWidgets.QLabel("Projektdateien auswählen"))
+            warning = self.QtWidgets.QLabel(document_upload_warning_text())
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+            if needs_cad:
+                snapshot_warning = self.QtWidgets.QLabel(
+                    "Der erzeugte Projektstand übernimmt gegebenenfalls "
+                    "Dokumentversionen des Ausgangsstands, nicht die gerade "
+                    "hochgeladenen."
+                )
+                snapshot_warning.setWordWrap(True)
+                layout.addWidget(snapshot_warning)
+            selection = self.QtWidgets.QTreeWidget()
+            selection.setHeaderLabels(["Pfad", "Status", "Größe"])
+            selection.setRootIsDecorated(False)
+            for item in document_items:
+                status = document_candidate_status_label(item)
+                size = format_bytes(item.get("size_bytes"))
+                entry = self.QtWidgets.QTreeWidgetItem(
+                    [
+                        item.get("path") or "",
+                        status,
+                        size,
+                    ]
+                )
+                entry.setData(0, self.QtCore.Qt.UserRole, item)
+                if item.get("status") in ("new", "changed"):
+                    entry.setFlags(
+                        entry.flags() | self.QtCore.Qt.ItemIsUserCheckable
+                    )
+                    entry.setCheckState(0, self.QtCore.Qt.Unchecked)
+                    checked_items.append(entry)
+                selection.addTopLevelItem(entry)
+            selection.resizeColumnToContents(0)
+            selection.setMinimumHeight(140)
+            layout.addWidget(selection, 1)
+            deleted_paths = [
+                item.get("path") or ""
+                for item in document_state.get("deleted") or []
+            ]
+            if deleted_paths:
+                deletion = self.QtWidgets.QLabel(
+                    "Lokale Löschung wird nicht auf den Server übertragen: "
+                    + ", ".join(deleted_paths)
+                )
+                deletion.setWordWrap(True)
+                layout.addWidget(deletion)
+            ignored = list(document_state.get("ignored") or [])
+            if ignored:
+                ignored_label = self.QtWidgets.QLabel(
+                    "Ignoriert (nicht hochladbar): " + ", ".join(ignored[:20])
+                )
+                ignored_label.setWordWrap(True)
+                layout.addWidget(ignored_label)
 
         layout.addWidget(self.QtWidgets.QLabel("Änderungskommentar"))
         comment = self.QtWidgets.QPlainTextEdit()
@@ -607,20 +866,42 @@ class PanelCheckoutMixin:
         ok_button = buttons.button(self.QtWidgets.QDialogButtonBox.Ok)
         ok_button.setText("Revision einchecken")
         ok_button.setEnabled(False)
-        comment.textChanged.connect(
-            lambda: ok_button.setEnabled(bool(comment.toPlainText().strip()))
-        )
+
+        def selected_documents():
+            return [
+                entry.data(0, self.QtCore.Qt.UserRole)
+                for entry in checked_items
+                if entry.checkState(0) == self.QtCore.Qt.Checked
+            ]
+
+        def update_ok():
+            has_documents = bool(selected_documents())
+            if needs_cad:
+                ok_button.setEnabled(bool(comment.toPlainText().strip()))
+            else:
+                ok_button.setEnabled(has_documents)
+
+        comment.textChanged.connect(update_ok)
+        if selection is not None:
+            selection.itemChanged.connect(lambda *_args: update_ok())
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        comment.setFocus()
+        if needs_cad:
+            comment.setFocus()
+        elif selection is not None:
+            selection.setFocus()
+
         if dialog.exec_() != self.QtWidgets.QDialog.Accepted:
             return None
         summary = comment.toPlainText().strip()
-        if not summary:
+        documents = selected_documents()
+        if needs_cad and not summary:
             self.set_status("Änderungskommentar ist erforderlich.", level="error")
             return None
-        return summary
+        if not needs_cad and not documents:
+            return None
+        return {"summary": summary, "documents": documents}
 
     def add_selected_file_to_active_checkout(self):
         checkout_id = self.active_checkout_id()

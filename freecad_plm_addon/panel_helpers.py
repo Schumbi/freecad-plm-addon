@@ -1,10 +1,16 @@
 """Labels, payloads and workflow decisions shared by panel sections."""
 
+import os
 from pathlib import Path
 import json
 import re
 
-from .workspace import safe_join, technically_changed_manifest_files
+from .workspace import (
+    checkout_metadata_document_mode,
+    document_candidates,
+    safe_join,
+    technically_changed_manifest_files,
+)
 
 
 def project_label(project):
@@ -623,7 +629,38 @@ def checkout_files_signature(manifest, checkout_path):
         target = safe_join(files_root, relative_path)
         stat = target.stat()
         signature.append((relative_path, stat.st_size, stat.st_mtime_ns))
-    return tuple(signature)
+    for item in manifest.get("documents") or []:
+        relative_path = item.get("path") or ""
+        if not relative_path:
+            continue
+        target = safe_join(files_root, relative_path)
+        try:
+            stat = target.stat()
+            signature.append((relative_path, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            signature.append((relative_path, None, None))
+    if files_root.exists():
+        for directory, dirnames, filenames in os.walk(files_root, followlinks=False):
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            base = Path(directory)
+            for name in filenames:
+                if name.startswith("."):
+                    continue
+                candidate = base / name
+                if candidate.is_symlink():
+                    continue
+                try:
+                    stat = candidate.stat()
+                except OSError:
+                    continue
+                signature.append(
+                    (
+                        candidate.relative_to(files_root).as_posix(),
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                    )
+                )
+    return tuple(sorted(set(signature)))
 
 
 def checkout_has_changes(
@@ -636,10 +673,46 @@ def checkout_has_changes(
         return True
     if manifest.get("removed_paths") or manifest.get("added_paths"):
         return True
+    if checkout_metadata_document_mode(checkout_metadata) == "pinned":
+        candidates = document_candidates(manifest, checkout_metadata, checkout_path)
+        if candidates["changed"] or candidates["deleted"] or candidates["new"]:
+            return True
     return bool(
         technically_changed_manifest_files(
             manifest,
             checkout_metadata,
             checkout_path,
         )
+    )
+
+
+def document_candidate_status_label(candidate):
+    status = str(candidate.get("status") or "").strip().lower()
+    return {
+        "new": "Neu",
+        "changed": "Geändert",
+        "deleted": "lokal entfernt",
+    }.get(status, status)
+
+
+def document_candidate_label(candidate, size_text=""):
+    status = document_candidate_status_label(candidate)
+    path = candidate.get("path") or ""
+    details = " · ".join(value for value in (status, size_text) if value)
+    return f"{path} · {details}" if details else path
+
+
+def document_upload_warning_text():
+    return (
+        "Nur angehakte Dateien werden hochgeladen. Sie werden sofort projektweit "
+        "sichtbar; ein späterer Check-in-Fehler macht sie nicht rückgängig. "
+        "Zwischenzeitliche Serverversionen können durch eine neue Version abgelöst werden."
+    )
+
+
+def document_upload_result_text(uploaded, pending):
+    return (
+        f"Projektdateien: {len(uploaded)} übertragen, {len(pending)} ausstehend. "
+        "Check-in nicht gesendet. Eine Wiederholung ist sicher; identische "
+        "Inhalte werden nicht doppelt versioniert."
     )

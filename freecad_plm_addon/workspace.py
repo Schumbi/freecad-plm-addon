@@ -1,7 +1,10 @@
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
+import unicodedata
 from contextlib import contextmanager
 from tempfile import TemporaryDirectory
 from datetime import datetime
@@ -11,11 +14,30 @@ from urllib.parse import urlparse
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
-from .errors import HashMismatchError, WorkspaceError
+from .errors import APIError, HashMismatchError, WorkspaceError
 from .fcstd_appearance import fcstd_appearance_signature
 
 CHECKOUT_METADATA_VERSION = 6
 PROJECT_FILE_SUFFIXES = {".fcstd", ".step", ".stp", ".stl"}
+MAX_CHECKOUT_DOCUMENTS = 10000
+MAX_CHECKOUT_DOCUMENTS_BYTES = 2 * 1024 * 1024 * 1024
+NEW_DOCUMENT_IGNORED_SUFFIXES = (
+    ".lck",
+    ".lock",
+    ".tmp",
+    ".swp",
+    ".swo",
+    ".fcstd1",
+    ".fcstd2",
+    ".fcbak",
+)
+CHECKOUT_DOCUMENT_BASELINE_FIELDS = (
+    "path",
+    "document_id",
+    "version_id",
+    "sha256",
+    "size_bytes",
+)
 IGNORED_DOCUMENT_PROPERTIES = {
     "LastModifiedBy",
     "LastModifiedDate",
@@ -67,6 +89,195 @@ def safe_join(root, relative_path):
 
 def safe_zip_path(path):
     return str(safe_relative_path(path, label="ZIP"))
+
+
+def safe_document_path(path):
+    """Validate a project document path used directly inside the files root."""
+    raw = str(path)
+    normalized = safe_relative_path(raw, label="Projektdatei")
+    text = normalized.as_posix()
+    invalid_characters = set('<>:"|?*')
+    if (
+        raw.endswith(("/", "\\"))
+        or "//" in raw.replace("\\", "/")
+        or text in ("", ".")
+        or text.endswith("/")
+        or len(text) > 500
+        or len(normalized.name) > 255
+        or any(len(part) > 255 for part in normalized.parts)
+        or any(
+            part == "."
+            for part in raw.replace("\\", "/").split("/")
+        )
+    ):
+        raise WorkspaceError(f"Ungültiger Projektdatei-Pfad: {path}")
+    for part in normalized.parts:
+        if (
+            any(character in invalid_characters or ord(character) < 32 for character in part)
+            or part.rstrip(" .") != part
+        ):
+            raise WorkspaceError(f"Ungültiger Projektdatei-Pfad: {path}")
+    return normalized
+
+
+def document_path_key(path):
+    """Portable comparison key: normalized Unicode and casefolded POSIX path."""
+    text = unicodedata.normalize("NFC", str(path).replace("\\", "/")).casefold()
+    return text
+
+
+def checkout_path_conflicts(revision_paths, document_paths):
+    """Return file/file or file/directory conflicts, or an empty list."""
+    groups = (
+        ("revision", [str(path) for path in revision_paths]),
+        ("project file", [str(path) for path in document_paths]),
+    )
+    owners = {}
+    for kind, paths in groups:
+        for path in paths:
+            key = document_path_key(path)
+            if key in owners:
+                return [path, owners[key][1]]
+            owners[key] = (kind, path)
+    parts_by_key = {}
+    for key, (_kind, path) in owners.items():
+        parts_by_key.setdefault(key, key.split("/"))
+    for key, (kind, path) in owners.items():
+        parts = parts_by_key[key]
+        for index in range(1, len(parts)):
+            parent = "/".join(parts[:index])
+            if parent in owners:
+                return [path, owners[parent][1]]
+    return []
+
+
+def _ensure_safe_document_target(root, relative_path):
+    root = Path(root)
+    path = safe_document_path(relative_path)
+    current = root
+    for part in path.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise WorkspaceError(f"Projektdatei-Pfad enthält einen Symlink: {relative_path}")
+        if current.exists() and not current.is_dir():
+            raise WorkspaceError(
+                f"Projektdatei kollidiert mit Checkout-Pfad: {relative_path}"
+            )
+    target = root.joinpath(*path.parts)
+    if target.exists() and target.is_symlink():
+        raise WorkspaceError(f"Projektdatei ist ein Symlink: {relative_path}")
+    if target.exists() and not target.is_file():
+        raise WorkspaceError(f"Projektdatei ist keine reguläre Datei: {relative_path}")
+    return target
+
+
+def _manifest_document(item):
+    if not isinstance(item, dict):
+        raise WorkspaceError("Ungültiges Checkout-Manifest: Projektdatei ist kein Objekt.")
+    path = str(item.get("path") or "")
+    safe_document_path(path)
+    sha256 = str(item.get("sha256") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise WorkspaceError(f"Ungültiger SHA-256 im Checkout-Manifest: {path}")
+    try:
+        size_bytes = int(item.get("size_bytes"))
+        document_id = int(item.get("document_id"))
+        version_id = int(item.get("version_id"))
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceError(f"Ungültige Projektdatei im Checkout-Manifest: {path}") from exc
+    if size_bytes < 0:
+        raise WorkspaceError(f"Ungültige Dateigröße im Checkout-Manifest: {path}")
+    return {
+        "path": path,
+        "document_id": document_id,
+        "version_id": version_id,
+        "version_number": item.get("version_number"),
+        "filename": item.get("filename"),
+        "sha256": sha256,
+        "size_bytes": size_bytes,
+        "download_url": item.get("download_url"),
+    }
+
+
+def checkout_manifest_documents(manifest):
+    """Return (mode, documents) for a checkout manifest.
+
+    ``mode`` is ``legacy`` when the server does not send the new fields,
+    ``unpinned`` for old checkouts without a baseline, and ``pinned`` for
+    checkouts whose active project documents were fixed at creation time.
+    """
+    if (
+        not isinstance(manifest, dict)
+        or "documents_pinned" not in manifest
+        or "documents" not in manifest
+    ):
+        return "legacy", []
+    pinned = manifest.get("documents_pinned")
+    if not isinstance(pinned, bool):
+        raise WorkspaceError(
+            "Ungültiges Checkout-Manifest: documents_pinned muss true oder false sein."
+        )
+    raw_documents = manifest.get("documents")
+    if raw_documents is None:
+        raw_documents = []
+    if not isinstance(raw_documents, list):
+        raise WorkspaceError("Ungültiges Checkout-Manifest: documents ist keine Liste.")
+    documents = [_manifest_document(item) for item in raw_documents]
+    documents.sort(key=lambda item: item["path"])
+    if not pinned:
+        if documents:
+            raise WorkspaceError(
+                "Ungültiges Checkout-Manifest: Alt-Checkout enthält Projektdateien."
+            )
+        return "unpinned", []
+    if len(documents) > MAX_CHECKOUT_DOCUMENTS:
+        raise WorkspaceError(
+            f"Checkout enthält mehr als {MAX_CHECKOUT_DOCUMENTS} Projektdateien."
+        )
+    total_bytes = sum(item["size_bytes"] for item in documents)
+    if total_bytes > MAX_CHECKOUT_DOCUMENTS_BYTES:
+        raise WorkspaceError("Checkout enthält mehr als 2 GiB gepinnte Projektdateien.")
+    return "pinned", documents
+
+
+def checkout_document_baseline(documents):
+    return [
+        {field: item[field] for field in CHECKOUT_DOCUMENT_BASELINE_FIELDS}
+        for item in documents
+        if item.get("path")
+    ]
+
+
+def validate_checkout_manifest(manifest):
+    """Validate all paths before any file or metadata is written."""
+    if not isinstance(manifest, dict):
+        raise WorkspaceError("Ungültiges Checkout-Manifest.")
+    mode, documents = checkout_manifest_documents(manifest)
+    revision_paths = []
+    for item in manifest.get("files") or []:
+        if not isinstance(item, dict) or not item.get("path"):
+            raise WorkspaceError("Ungültiges Checkout-Manifest: Datei ohne Pfad.")
+        safe_relative_path(item["path"])
+        revision_paths.append(item["path"])
+    conflicts = checkout_path_conflicts(
+        revision_paths, [item["path"] for item in documents]
+    )
+    if conflicts:
+        raise WorkspaceError(
+            "Projektdatei kollidiert mit Checkout-Pfad: "
+            f"{' / '.join(conflicts)}. Checkout nicht angelegt."
+        )
+    return mode, documents
+
+
+def checkout_metadata_document_mode(metadata):
+    if not isinstance(metadata, dict) or "documents_pinned" not in metadata:
+        return "legacy"
+    if not metadata.get("documents_pinned"):
+        return "unpinned"
+    if not isinstance(metadata.get("documents"), list):
+        return "legacy"
+    return "pinned"
 
 
 def collect_project_fcstd_files(source_dir):
@@ -343,12 +554,31 @@ def document_source_revision(path, workspace_root, server_url, *, with_context=F
     raise WorkspaceError("Das aktive Dokument gehört zu keiner bekannten PLM-Revision.")
 
 
+def _atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def write_checkout_metadata(path, metadata):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    (path / "checkout.json").write_text(
+    _atomic_write_text(
+        path / "checkout.json",
         json.dumps(metadata, indent=2, sort_keys=True),
-        encoding="utf-8",
     )
 
 
@@ -419,6 +649,250 @@ def ensure_checkout_manifest_files(client, manifest, path):
             raise HashMismatchError(f"SHA-256 stimmt nicht: {target}")
         downloaded.append(target)
     return downloaded
+
+
+def _ensure_safe_document_root(target_root):
+    target_root = Path(target_root)
+    if target_root.is_symlink():
+        raise WorkspaceError(f"Projektdatei-Ordner ist ein Symlink: {target_root}")
+    return target_root
+
+
+def ensure_checkout_document_files(client, manifest, path):
+    """Download pinned project documents without overwriting local files."""
+    _mode, documents = validate_checkout_manifest(manifest)
+    target_root = _ensure_safe_document_root(files_root(path))
+    downloaded = []
+    for item in documents:
+        target = _ensure_safe_document_target(target_root, item["path"])
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_safe_document_target(target_root, item["path"])
+        try:
+            client.download_project_document(
+                item["version_id"], target, item["sha256"]
+            )
+        except APIError as exc:
+            if "SHA-256" in str(exc):
+                raise WorkspaceError(
+                    f"SHA-256 oder Dateigröße stimmt nicht: {target}"
+                ) from exc
+            raise
+        if not target.is_file() or target.is_symlink():
+            raise WorkspaceError(f"Projektdatei ist keine reguläre Datei: {item['path']}")
+        if target.stat().st_size != item["size_bytes"] or sha256_file(target) != item["sha256"]:
+            target.unlink(missing_ok=True)
+            raise WorkspaceError(f"SHA-256 oder Dateigröße stimmt nicht: {target}")
+        downloaded.append(target)
+    return downloaded
+
+
+def _ignored_new_document_name(name):
+    lower = str(name).lower()
+    if lower.startswith(".") or lower.endswith("~"):
+        return True
+    return any(lower.endswith(suffix) for suffix in NEW_DOCUMENT_IGNORED_SUFFIXES)
+
+
+def _path_has_hidden_segment(relative_path):
+    return any(part.startswith(".") for part in PurePosixPath(relative_path).parts)
+
+
+def _upload_journal_hashes(metadata):
+    """Read path-bound upload hashes from the optional journal, tolerantly."""
+    journal = {}
+    uploads = metadata.get("uploads") if isinstance(metadata, dict) else None
+    if not isinstance(uploads, list):
+        return journal
+    for entry in uploads:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        sha256 = entry.get("sha256")
+        if not isinstance(path, str) or not isinstance(sha256, str):
+            continue
+        if not path or not sha256:
+            continue
+        journal.setdefault(document_path_key(path), set()).add(sha256.lower())
+    return journal
+
+
+def document_candidates(manifest, metadata, path):
+    """Collect changed, missing and new project files for a checkout."""
+    mode = checkout_metadata_document_mode(metadata)
+    result = {
+        "mode": mode,
+        "changed": [],
+        "deleted": [],
+        "new": [],
+        "ignored": [],
+    }
+    if mode != "pinned":
+        return result
+
+    upload_hashes = _upload_journal_hashes(metadata)
+    target_root = _ensure_safe_document_root(files_root(path))
+    baseline = metadata.get("documents") or []
+    baseline_by_key = {}
+    for item in baseline:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        safe_document_path(item["path"])
+        baseline_by_key[document_path_key(item["path"])] = item
+
+    revision_keys = {
+        document_path_key(item["path"])
+        for item in (manifest or {}).get("files") or []
+        if isinstance(item, dict) and item.get("path")
+    }
+
+    for key, item in sorted(baseline_by_key.items()):
+        target = _ensure_safe_document_target(target_root, item["path"])
+        if not target.exists():
+            result["deleted"].append(
+                {
+                    "path": item["path"],
+                    "status": "deleted",
+                    "document_id": item.get("document_id"),
+                    "version_id": item.get("version_id"),
+                }
+            )
+            continue
+        digest = sha256_file(target)
+        size_bytes = target.stat().st_size
+        if digest != item.get("sha256") or size_bytes != item.get("size_bytes"):
+            if digest.lower() in upload_hashes.get(key, ()):
+                # Same content was already uploaded; journal suppresses it
+                # until the file changes again.
+                continue
+            result["changed"].append(
+                {
+                    "path": item["path"],
+                    "status": "changed",
+                    "local_path": target,
+                    "sha256": digest,
+                    "base_sha256": item.get("sha256"),
+                    "size_bytes": size_bytes,
+                    "document_id": item.get("document_id"),
+                    "version_id": item.get("version_id"),
+                }
+            )
+
+    new_files = []
+    if target_root.exists():
+        for directory, dirnames, filenames in os.walk(target_root, followlinks=False):
+            base = Path(directory)
+            kept_dirs = []
+            for name in dirnames:
+                candidate = base / name
+                relative = candidate.relative_to(target_root).as_posix()
+                if name.startswith("."):
+                    continue
+                if candidate.is_symlink():
+                    result["ignored"].append(relative + "/")
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in filenames:
+                if _ignored_new_document_name(name):
+                    continue
+                candidate = base / name
+                relative = candidate.relative_to(target_root).as_posix()
+                if _path_has_hidden_segment(relative):
+                    continue
+                if candidate.is_symlink() or not candidate.is_file():
+                    result["ignored"].append(relative)
+                    continue
+                key = document_path_key(relative)
+                if key in revision_keys or key in baseline_by_key:
+                    continue
+                if candidate.suffix.lower() in PROJECT_FILE_SUFFIXES:
+                    continue
+                try:
+                    safe_document_path(relative)
+                except WorkspaceError:
+                    result["ignored"].append(relative)
+                    continue
+                digest = sha256_file(candidate)
+                if digest.lower() in upload_hashes.get(key, ()):
+                    continue
+                new_files.append(
+                    {
+                        "path": relative,
+                        "status": "new",
+                        "local_path": candidate,
+                        "sha256": digest,
+                        "size_bytes": candidate.stat().st_size,
+                    }
+                )
+
+    all_paths = [item["path"] for item in new_files]
+    occupied_paths = [
+        item["path"]
+        for item in (manifest or {}).get("files") or []
+        if isinstance(item, dict) and item.get("path")
+    ]
+    occupied_paths.extend(item["path"] for item in baseline_by_key.values())
+    conflict = checkout_path_conflicts(occupied_paths, all_paths)
+    if conflict:
+        raise WorkspaceError(
+            "Projektdatei kollidiert mit Checkout-Pfad: "
+            f"{' / '.join(conflict)}. Upload nicht gestartet."
+        )
+    if len(new_files) > MAX_CHECKOUT_DOCUMENTS:
+        raise WorkspaceError(
+            f"Zu viele neue Projektdateien: {len(new_files)}. "
+            f"Maximal {MAX_CHECKOUT_DOCUMENTS} werden unterstützt."
+        )
+    new_files.sort(key=lambda item: item["path"])
+    result["new"] = new_files
+    return result
+
+
+def append_checkout_upload(metadata, checkout_path, path, sha256, version):
+    version = version if isinstance(version, dict) else {}
+    entry = {
+        "path": path,
+        "sha256": sha256,
+        "version_id": version.get("id"),
+        "version_number": version.get("number"),
+        "document_id": version.get("document_id"),
+    }
+    uploads = metadata.get("uploads")
+    if not isinstance(uploads, list):
+        uploads = []
+    uploads.append(entry)
+    metadata["uploads"] = uploads
+    write_checkout_metadata(checkout_path, metadata)
+    return entry
+
+
+@contextmanager
+def document_upload_copies(candidates):
+    """Copy project files to private temporary paths and verify them again."""
+    with TemporaryDirectory(prefix="plm-document-upload-") as directory:
+        copies = []
+        for index, item in enumerate(candidates):
+            source = Path(item["local_path"])
+            if source.is_symlink() or not source.is_file():
+                raise WorkspaceError(
+                    f"Projektdatei ist keine reguläre Datei: {item.get('path')}"
+                )
+            target = Path(directory) / str(index) / source.name
+            target.parent.mkdir()
+            shutil.copyfile(source, target)
+            if (
+                sha256_file(target) != item["sha256"]
+                or target.stat().st_size != item["size_bytes"]
+                or sha256_file(source) != item["sha256"]
+            ):
+                raise WorkspaceError(
+                    f"Datei wurde während des Check-ins geändert: {item.get('path')}. "
+                    "Bitte erneut einchecken."
+                )
+            copies.append({**item, "local_path": target})
+        yield copies
 
 
 def _hash_zip_members(path, include_member):
@@ -598,7 +1072,26 @@ def build_checkout_metadata(manifest, path):
         if not target.exists():
             raise WorkspaceError(f"Checkout-Datei fehlt: {target}")
         files.append(checkout_file_metadata(item, target))
-    return {"version": CHECKOUT_METADATA_VERSION, "files": files}
+    metadata = {"version": CHECKOUT_METADATA_VERSION, "files": files}
+    mode, documents = checkout_manifest_documents(manifest)
+    if mode != "legacy":
+        metadata["documents_pinned"] = mode == "pinned"
+        metadata["documents"] = checkout_document_baseline(documents)
+    return metadata
+
+
+def _carry_checkout_document_sections(manifest, metadata, result):
+    mode, documents = checkout_manifest_documents(manifest)
+    if mode != "legacy":
+        result["documents_pinned"] = mode == "pinned"
+        result["documents"] = checkout_document_baseline(documents)
+    else:
+        for key in ("documents_pinned", "documents"):
+            if key in metadata:
+                result[key] = metadata[key]
+    if isinstance(metadata.get("uploads"), list):
+        result["uploads"] = metadata["uploads"]
+    return result
 
 
 def merge_checkout_metadata(manifest, metadata, path):
@@ -622,7 +1115,11 @@ def merge_checkout_metadata(manifest, metadata, path):
         if not target.exists():
             raise WorkspaceError(f"Checkout-Datei fehlt: {target}")
         files.append(checkout_file_metadata(item, target))
-    return {"version": CHECKOUT_METADATA_VERSION, "files": files}
+    return _carry_checkout_document_sections(
+        manifest,
+        metadata,
+        {"version": CHECKOUT_METADATA_VERSION, "files": files},
+    )
 
 
 def ensure_checkout_metadata(manifest, path):
@@ -637,6 +1134,24 @@ def ensure_checkout_metadata(manifest, path):
             "Checkout-Metadaten sind veraltet. Bitte Checkout abbrechen und neu auschecken."
         )
     return metadata
+
+
+def ensure_checkout_document_baseline(manifest, metadata, path):
+    """Add a missing document baseline from a verified manifest only."""
+    mode, documents = checkout_manifest_documents(manifest)
+    if mode == "legacy":
+        return metadata
+    expected = checkout_document_baseline(documents)
+    if (
+        metadata.get("documents_pinned") == (mode == "pinned")
+        and metadata.get("documents") == expected
+    ):
+        return metadata
+    updated = dict(metadata)
+    updated["documents_pinned"] = mode == "pinned"
+    updated["documents"] = expected
+    write_checkout_metadata(path, updated)
+    return updated
 
 
 def changed_manifest_files(manifest, path):

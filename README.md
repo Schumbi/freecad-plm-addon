@@ -7,7 +7,7 @@ Die nutzerorientierte Darstellung für den Addon Manager steht in
 
 ## Status
 
-Aktuelle Paketversion: **0.1.15** (2026-12-03). Änderungen stehen im
+Aktuelle Paketversion: **0.1.16** (2026-12-16). Änderungen stehen im
 [Changelog](CHANGELOG.md).
 
 Arbeitsfähige FreeCAD-Workbench für den aktuellen PLM-Addon-Workflow. Die
@@ -32,6 +32,9 @@ Aktuell umgesetzt:
 - Check-in für Root- und referenzierte Dateien; unveränderte Dateien und
   technische FreeCAD-Speicherartefakte werden nicht als neue Revision
   eingecheckt.
+- Projektdateien (Schriften, SVGs, sonstige Dateien) werden beim Checkout
+  versionsfest mitgeladen und beim Check-in einzeln und standardmäßig nicht
+  ausgewählt zum Upload angeboten.
 - Checkout abbrechen.
 - Projektmetadaten im Addon bearbeiten: Code, Name, Status, Datum und
   Beschreibung.
@@ -140,6 +143,60 @@ Ansichten verfügbar. STEP/STP werden beim schreibgeschützten Öffnen über
 FreeCADs `Import`-Modul und STL über das `Mesh`-Modul in ein neues, nicht
 gespeichertes Arbeitsdokument geladen. Sie können außerdem als unveränderte
 Begleitdateien in einem FCStd-Checkout liegen.
+
+## Projektdateien im Checkout
+
+Ein neuer Checkout lädt neben den Revisionsdateien alle beim Anlegen aktiven
+Projektdateien (Schriften, SVGs, PDFs usw.) versionsfest nach
+`checkout-<id>/files/<pfad>`. Das Addon prüft SHA-256 und Dateigröße jeder
+Datei, speichert die Server-Baseline in `checkout.json` und überschreibt keine
+vorhandenen lokalen Dateien. Projektdateipfade und Revisionspfade teilen sich
+denselben Namensraum; gleiche Pfade sowie Datei-/Ordner-Präfixe lehnt der
+Checkout ab.
+
+Beim Check-in zeigt der Dialog eine getrennte Liste **Projektdateien
+auswählen**. Neue und geänderte Dateien sind dort standardmäßig **nicht**
+angehakt. Ausgewählte Dateien werden in Pfadreihenfolge vor dem CAD-Check-in
+hochgeladen. Uploads sind sofort projektweit sichtbar und werden durch einen
+späteren CAD-Fehler nicht zurückgenommen; zwischenzeitliche Serverversionen
+können abgelöst werden. Teilfehler stoppen den Ablauf, der Checkout bleibt
+aktiv und die Erfolge sowie ausstehenden Dateien werden angezeigt. Lokal
+gelöschte Projektdateien werden nur angezeigt, nicht auf dem Server gelöscht.
+Bereits übertragene, seitdem unveränderte Dateien bietet das Addon nicht
+erneut an; erst eine weitere Inhaltsänderung macht sie wieder zum Kandidaten.
+Nur-Dokument-Änderungen senden keinen künstlichen CAD-Check-in; der Checkout
+bleibt aktiv.
+
+Grenzen: maximal 10.000 gepinnte Projektdateien und 2 GiB Gesamtgröße pro
+Checkout; der Server begrenzt eine einzelne Projektdatei standardmäßig auf
+200 MiB (`PLM_MAX_PROJECT_DOCUMENT_BYTES`). Neue Kandidaten werden auf 10.000
+begrenzt. Versteckte Dateien/Ordner sowie `*~`, `*.lck`, `*.lock`, `*.tmp`,
+`*.swp`, `*.swo`, `*.FCStd1`, `*.FCStd2` und `*.FCBak` werden bei der Suche nach neuen
+Dateien ignoriert. Neue lokale `.fcstd`, `.step`, `.stp` und `.stl` werden
+nicht als Projektdatei angeboten, sondern über den bestehenden
+CAD-Workflow behandelt; bereits gepinnte Dateien dieser Endungen werden
+weiterhin auf Änderungen geprüft. Symlinks und spezielle Dateien werden nie
+hochgeladen. Ein beim CAD-Check-in erzeugter Projektstand übernimmt
+gegebenenfalls die Dokumentversionen des Ausgangsstands, nicht die gerade
+hochgeladenen Projektdateien.
+
+Draft-ShapeString-Schriften trägt der Nutzer als relativen Pfad in der
+FreeCAD-Eigenschaft `FontFile` ein, bezogen auf das Verzeichnis der jeweiligen
+FCStd: für `files/Modell.FCStd` und `files/fonts/Logo.ttf` also
+`./fonts/Logo.ttf`; liegt die FCStd unter `files/baugruppe/`, lautet der Pfad
+`../fonts/Logo.ttf`. Der FreeCAD-Dateidialog schreibt absolute Pfade, deshalb
+muss die Eigenschaft anschließend manuell angepasst werden. Schriften werden
+weder installiert noch automatisch konvertiert.
+
+Das Feature benötigt einen Server mit Projektdatei-Checkout (Migration 0043)
+und die Token-Scopes `read`, `write` und `checkout`. Ältere Addons ignorieren
+die neuen Manifestfelder und erhalten keine Projektdateien; mindestens Addon
+**0.1.16** verwenden (bei älteren Ständen Addon aktualisieren und FreeCAD neu
+starten). Gegenüber älteren Servern ohne die Manifestfelder bleibt der
+CAD-Ablauf unverändert nutzbar; das Addon zeigt dann den Hinweis „Server
+unterstützt Projektdateien im Checkout nicht“. Alt-Checkouts mit
+`documents_pinned: false` erhalten keine nachträgliche Baseline und bieten
+weder Scan noch Upload an.
 
 Der Befehl `PLM-Link öffnen` akzeptiert Revisionslinks aus dem Web-UI. Beim
 FreeCAD-Start richtet das Addon das Schema `freecad-plm://` automatisch für den

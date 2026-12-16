@@ -478,6 +478,46 @@ class PLMClientTests(unittest.TestCase):
             self.assertIn(b"root", body)
             self.assertIn(b"child", body)
 
+    def test_upload_project_document_posts_path_and_file(self):
+        client = PLMClient("https://plm.example", "token")
+        payload = {
+            "document": {"id": 17, "path": "fonts/Logo.ttf"},
+            "version": {"id": 33, "number": 2, "sha256": "a" * 64},
+            "created": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Logo.ttf"
+            path.write_bytes(b"font")
+            with patch("urllib.request.urlopen", return_value=FakeResponse(payload)) as urlopen:
+                self.assertEqual(
+                    client.upload_project_document(5, path, "fonts/Logo.ttf"),
+                    payload,
+                )
+            req = urlopen.call_args.args[0]
+            self.assertEqual(
+                req.full_url,
+                "https://plm.example/api/projects/5/documents/",
+            )
+            self.assertIn(b'name="path"\r\n\r\nfonts/Logo.ttf', req.data)
+            self.assertIn(b'filename="Logo.ttf"', req.data)
+            self.assertIn(b"font", req.data)
+
+    def test_download_project_document_uses_version_url_and_checks_hash(self):
+        client = PLMClient("https://plm.example", "token")
+        digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "Logo.ttf"
+            with patch.object(
+                client, "_absolute_urlopen", return_value=FakeResponse(b"abc")
+            ) as urlopen:
+                client.download_project_document(33, target, digest)
+            self.assertEqual(target.read_bytes(), b"abc")
+            req = urlopen.call_args.args[0]
+            self.assertEqual(
+                req.full_url,
+                "https://plm.example/api/document-versions/33/file/",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
