@@ -366,6 +366,7 @@ class PanelStateMixin:
                 ("FCStd-Hauptdatei festlegen", self.choose_project_main_file),
                 ("Lokale FCStd hinzufügen", self.add_local_fcstd_part_dialog),
                 ("Projekt importieren", self.import_project_dialog),
+                ("Projektdateien", self.open_project_documents_dialog),
                 ("Projekt bearbeiten", self.show_project_dialog),
             ]
         elif kind == "part" and not revision:

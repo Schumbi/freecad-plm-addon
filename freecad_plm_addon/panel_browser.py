@@ -517,6 +517,7 @@ class PanelBrowserMixin:
             "Druckprojekt öffnen/erstellen",
             "Lokale FCStd hinzufügen",
             "FCStd-Hauptdatei festlegen",
+            "Projektdateien",
             "Projekt bearbeiten",
             "Projekt importieren",
             "Aktualisieren",

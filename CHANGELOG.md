@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.17 – 2026-12-16
+
+- Bugfix: **Projektdateien** ist wieder erreichbar über **Mehr →
+  Projektdateien** und das Rechtsklick-Kontextmenü eines Projekts. Der Dialog
+  listet Projektdateien, lädt sie hoch (optional mit Zielordner) und öffnet
+  sie lokal.
+
 ## 0.1.16 – 2026-12-16
 
 - Checkout lädt gepinnte Projektdateien (Schriften, SVGs, sonstige Dateien)

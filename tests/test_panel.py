@@ -645,6 +645,61 @@ class PanelTests(unittest.TestCase):
             "checkin",
         )
 
+    def test_project_context_actions_offer_project_documents(self):
+        panel = object.__new__(PLMPanel)
+        panel.browser_tree = Mock()
+        panel.browser_tree.currentItem.return_value = Mock()
+        panel.tree_item_kind = Mock(return_value="project")
+        panel.selected_project = Mock(return_value={"id": 7, "code": "PRJ"})
+        panel.selected_part = Mock(return_value=None)
+        panel.selected_revision = Mock(return_value=None)
+        panel.selected_tree_checkout = Mock(return_value=None)
+        panel.active_checkout_id = Mock(return_value=None)
+        panel.server_url = Mock()
+        panel.server_url.text.return_value = ""
+        panel.api_token = Mock()
+        panel.api_token.text.return_value = ""
+        panel.set_context_actions = Mock()
+
+        panel.update_context_actions()
+
+        more = panel.set_context_actions.call_args.args[3]
+        callbacks = dict(more)
+        self.assertIn("Projektdateien", callbacks)
+        self.assertIs(
+            callbacks["Projektdateien"].__func__,
+            panel.open_project_documents_dialog.__func__,
+        )
+        labels = [label for label, _callback in more]
+        self.assertLess(labels.index("Projektdateien"), labels.index("Projekt bearbeiten"))
+
+    def test_project_files_is_in_browser_context_menu_priority(self):
+        panel = object.__new__(PLMPanel)
+        item = Mock()
+        position = Mock()
+        panel.QtWidgets = Mock()
+        menu = panel.QtWidgets.QMenu.return_value
+        panel.browser_tree = Mock()
+        panel.browser_tree.itemAt.return_value = item
+        panel.tree_item_kind = Mock(return_value="project")
+        panel.selected_revision = Mock(return_value=None)
+        panel.update_context_actions = Mock()
+        panel.context_primary_label = "Neues Teil"
+        panel.context_primary_callback = Mock()
+        panel.context_more_actions = [
+            ("Projektdateien", Mock()),
+            ("Projekt bearbeiten", Mock()),
+            ("Projekt importieren", Mock()),
+            ("FCStd-Hauptdatei festlegen", Mock()),
+            ("Lokale FCStd hinzufügen", Mock()),
+        ]
+
+        panel.show_browser_context_menu(position)
+
+        labels = [call.args[0] for call in menu.addAction.call_args_list]
+        self.assertIn("Projektdateien", labels)
+        self.assertLess(labels.index("Projektdateien"), labels.index("Projekt bearbeiten"))
+
     def test_checkout_display_name_uses_path_name(self):
         self.assertEqual(
             checkout_display_name("/home/ralf/FreeCAD-PLM/checkout/Box.FCStd"),

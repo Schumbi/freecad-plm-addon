@@ -7,7 +7,7 @@ Die nutzerorientierte Darstellung für den Addon Manager steht in
 
 ## Status
 
-Aktuelle Paketversion: **0.1.16** (2026-12-16). Änderungen stehen im
+Aktuelle Paketversion: **0.1.17** (2026-12-16). Änderungen stehen im
 [Changelog](CHANGELOG.md).
 
 Arbeitsfähige FreeCAD-Workbench für den aktuellen PLM-Addon-Workflow. Die
@@ -154,6 +154,11 @@ vorhandenen lokalen Dateien. Projektdateipfade und Revisionspfade teilen sich
 denselben Namensraum; gleiche Pfade sowie Datei-/Ordner-Präfixe lehnt der
 Checkout ab.
 
+Projektdateien außerhalb eines Checkouts erreichst Du im Projektbaum über
+**Mehr → Projektdateien** oder per Rechtsklick auf das Projekt →
+**Projektdateien**. Der Dialog listet die Dateien des Projekts, öffnet sie
+lokal und bietet **Hochladen** mit optionalem Zielordner an.
+
 Beim Check-in zeigt der Dialog eine getrennte Liste **Projektdateien
 auswählen**. Neue und geänderte Dateien sind dort standardmäßig **nicht**
 angehakt. Ausgewählte Dateien werden in Pfadreihenfolge vor dem CAD-Check-in
@@ -191,7 +196,7 @@ weder installiert noch automatisch konvertiert.
 Das Feature benötigt einen Server mit Projektdatei-Checkout (Migration 0043)
 und die Token-Scopes `read`, `write` und `checkout`. Ältere Addons ignorieren
 die neuen Manifestfelder und erhalten keine Projektdateien; mindestens Addon
-**0.1.16** verwenden (bei älteren Ständen Addon aktualisieren und FreeCAD neu
+**0.1.17** verwenden (bei älteren Ständen Addon aktualisieren und FreeCAD neu
 starten). Gegenüber älteren Servern ohne die Manifestfelder bleibt der
 CAD-Ablauf unverändert nutzbar; das Addon zeigt dann den Hinweis „Server
 unterstützt Projektdateien im Checkout nicht“. Alt-Checkouts mit
